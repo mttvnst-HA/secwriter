@@ -67,6 +67,17 @@ const NOOP_LOG = {
   error: () => {},
 };
 
+// Attribute values and block ids are document content, so they are clipped
+// before logging, and migrateRoom caps per-item warnings per room. Without
+// both, log volume is (runs x value length), all under the 8 MB doc cap.
+const MAX_LOG_VALUE_CHARS = 64;
+const MAX_ITEM_WARNINGS_PER_ROOM = 20;
+
+function clipForLog(value) {
+  const s = value !== null && typeof value === 'object' ? '[object]' : String(value);
+  return s.length > MAX_LOG_VALUE_CHARS ? `${s.slice(0, MAX_LOG_VALUE_CHARS)}...` : s;
+}
+
 /**
  * Detect whether a Y.Doc still needs the v2 substrate migration.
  *
@@ -126,7 +137,7 @@ function mapYTextAttrsToYpmMarks(rawAttrs, log, blockId) {
       if (rawAttrs.mark === 'tai' && rawAttrs.markOption) m.option = rawAttrs.markOption;
       out.inlineMark = m;
     } else {
-      log.warn('migrate.unknown-mark', { roomBlock: blockId || null, kind: String(rawAttrs.mark) });
+      log.warn('migrate.unknown-mark', { roomBlock: blockId ? clipForLog(blockId) : null, kind: clipForLog(rawAttrs.mark) });
     }
   }
 
@@ -142,7 +153,7 @@ function mapYTextAttrsToYpmMarks(rawAttrs, log, blockId) {
         authorColor: rawAttrs.revisionAuthorColor || null,
       };
     } else {
-      log.warn('migrate.unknown-revision', { roomBlock: blockId || null, kind: String(rawAttrs.revision) });
+      log.warn('migrate.unknown-revision', { roomBlock: blockId ? clipForLog(blockId) : null, kind: clipForLog(rawAttrs.revision) });
     }
   }
 
@@ -315,7 +326,20 @@ function buildYXmlFragmentFromYText(yText, opts = {}) {
  * for callers (test harness primarily).
  */
 function migrateRoom(ydoc, options = {}) {
-  const log = options.log || NOOP_LOG;
+  const roomLog = options.log || NOOP_LOG;
+  // Per-item warnings (unknown mark/revision per run, block-failed per
+  // block) are capped per room and per event, so run-level noise cannot use
+  // up the block-failed budget; the overflow is reported once as a count.
+  const warnCounts = new Map();
+  let suppressedWarnings = 0;
+  const log = {
+    warn: (event, fields) => {
+      const n = (warnCounts.get(event) || 0) + 1;
+      warnCounts.set(event, n);
+      if (n <= MAX_ITEM_WARNINGS_PER_ROOM) roomLog.warn(event, fields);
+      else suppressedWarnings++;
+    },
+  };
   const yMeta = ydoc.getMap('meta');
   const yStore = ydoc.getMap('store');
 
@@ -364,7 +388,7 @@ function migrateRoom(ydoc, options = {}) {
         partial = true;
         skippedCount++;
         log.warn('migrate.block-failed', {
-          blockId,
+          blockId: clipForLog(blockId),
           err: err.message,
         });
         // Leave the Y.Text in place. v1 / v2-fallback clients can keep
@@ -381,10 +405,13 @@ function migrateRoom(ydoc, options = {}) {
     }
   }, MIGRATION_ORIGIN);
 
+  if (suppressedWarnings > 0) {
+    roomLog.warn('migrate.warnings-suppressed', { count: suppressedWarnings });
+  }
   if (partial) {
-    log.warn('migrate.partial', { migratedCount, skippedCount });
+    roomLog.warn('migrate.partial', { migratedCount, skippedCount });
   } else {
-    log.info('migrate.complete', { migratedCount });
+    roomLog.info('migrate.complete', { migratedCount });
   }
 
   return {
