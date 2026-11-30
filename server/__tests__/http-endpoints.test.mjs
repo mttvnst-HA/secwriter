@@ -383,6 +383,32 @@ describe('HTTP endpoints', () => {
     assert.ok(resp.body.toString().includes('no active session'));
   });
 
+  it('POST /rooms/:roomId/upload rejects a TBL with too many line breaks (413, doc untouched)', async () => {
+    const { serializeSEC } = await import('../../src/lib/sec-serializer.js');
+    const blocks = [
+      { id: 'b1', type: 'title', part: 1, depth: 0, html: 'GENERAL' },
+      { id: 'b2', type: 'txt', part: 1, depth: 0, section: 'b1', html: 'Hello.' },
+    ];
+    const secXml = serializeSEC(blocks, { sectionNumber: '01 00 00', sectionTitle: 'TEST' })
+      .replace('<TXT>Hello.</TXT>', `<TXT>Hello.</TXT><TBL>${'x<BRK/>'.repeat(50000)}</TBL>`);
+
+    const Y = require('yjs');
+    const ydoc = new Y.Doc();
+    ydoc.getArray('order');
+    ydoc.getMap('store');
+    boundDocs.set('_public/upload-limit-room', ydoc);
+    try {
+      const t0 = Date.now();
+      const resp = await httpPost(`${baseUrl}/rooms/upload-limit-room/upload`, Buffer.from(secXml));
+      assert.ok(Date.now() - t0 < 5000, 'rejected quickly');
+      assert.strictEqual(resp.status, 413);
+      assert.ok(resp.body.toString().includes('structural limits'));
+      assert.strictEqual(ydoc.getMap('store').size, 0, 'live doc not seeded');
+    } finally {
+      boundDocs.delete('_public/upload-limit-room');
+    }
+  });
+
   it('HTTP returns 401 when auth rejects token', async () => {
     const { createHttpHandler } = require('../http-handler.cjs');
     const rejectAuth = {
