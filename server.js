@@ -31,7 +31,16 @@ const INDEX = join(DIST, 'index.html');
 const server = createServer(async (req, res) => {
   // WHATWG URL parsing collapses `.`/`..` (and `%2e`) segments before we
   // touch the filesystem, so `join` can never escape DIST.
-  const url = new URL(req.url, `http://${req.headers.host}`);
+  // Constant base: a client-supplied Host header must not affect parsing, and
+  // an unparseable target (`//`, `/\`) is a 400, not an unhandled rejection.
+  let url;
+  try {
+    url = new URL(req.url, 'http://localhost');
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    res.end('Bad Request');
+    return;
+  }
   const exactPath = join(DIST, url.pathname);
 
   // Read the exact path directly and fall back to index.html (SPA routing)
