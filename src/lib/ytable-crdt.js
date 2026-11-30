@@ -110,18 +110,16 @@ export function yStructureToTable(yMap) {
   if (stylesStr !== undefined) result.styles = JSON.parse(stylesStr);
 
   const yRows = yMap.get('rows');
-  if (!yRows || typeof yRows.length !== 'number') return result;
+  if (!yRows || typeof yRows.toArray !== 'function') return result;
 
-  for (let r = 0; r < yRows.length; r++) {
-    const yRow = yRows.get(r);
-    if (!yRow || typeof yRow.length !== 'number') continue;
+  // One linear pass per sequence: indexed get(i) loops are O(L^2) when a
+  // client puts a long string-content item into rows or a row. Rows must
+  // be arrays and cells must be maps; anything else is skipped.
+  for (const yRow of yRows.toArray()) {
+    if (!yRow || typeof yRow.toArray !== 'function') continue;
     const row = [];
-    for (let c = 0; c < yRow.length; c++) {
-      const yCell = yRow.get(c);
-      if (!yCell || typeof yCell.get !== 'function') {
-        row.push({ text: '', colspan: 1 });
-        continue;
-      }
+    for (const yCell of yRow.toArray()) {
+      if (!yCell || typeof yCell.get !== 'function') continue;
       const yText = yCell.get('text');
       const cell = {
         text: yText ? yTextToHtml(yText) : '',
