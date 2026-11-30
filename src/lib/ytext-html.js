@@ -25,6 +25,8 @@
  * in the legacy substrate that the schema split affects.
  */
 
+import { readTextDelta } from './ytext-delta.js';
+
 /**
  * Escape special HTML characters in text content.
  * @param {string} str
@@ -58,6 +60,9 @@ const VALID_MARKS = new Set(['rid', 'srf', 'sub', 'eng', 'met', 'tai', 'tst', 'u
 const NESTING_KEYS = ['comment', 'revision', 'mark', 'bold', 'italic', 'underline'];
 // Auxiliary keys that modify how a primary key renders
 const AUX_KEYS = ['markOption', 'revisionAuthor', 'revisionAuthorColor', 'commentResolved'];
+// Only these keys are read out of peer-written Y.Text (bounded; see ytext-delta.js).
+const LEGACY_KEYS = new Set([...NESTING_KEYS, ...AUX_KEYS]);
+const isLegacyKey = (key) => LEGACY_KEYS.has(key);
 
 /**
  * Check if two attribute objects produce the same HTML tags.
@@ -344,7 +349,7 @@ export function htmlToAttrList(html) {
  * @returns {Array<{char: string, attrs: object}>}
  */
 function yTextToAttrList(yText) {
-  const deltas = yText.toDelta();
+  const deltas = readTextDelta(yText, isLegacyKey);
   const result = [];
   for (const delta of deltas) {
     const raw = delta.attributes || {};
@@ -535,8 +540,9 @@ export function applyHtmlToYText(yText, newHtml) {
  * @returns {string}
  */
 export function yTextToHtml(yText) {
-  // toDelta() returns an array of { insert: string, attributes?: object }
-  const deltas = yText.toDelta();
+  // Bounded toDelta(): { insert: string, attributes?: object } per run,
+  // known keys only. Throws TextDeltaBudgetError over the caps.
+  const deltas = readTextDelta(yText, isLegacyKey);
   if (!deltas || deltas.length === 0) return '';
 
   // Merge adjacent deltas with identical attributes before rendering.

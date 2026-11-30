@@ -108,6 +108,34 @@ test('store refuses an over-8MB doc and does NOT call writeRoom', async () => {
   assert.equal(ok, false);
 });
 
+test('store records a persist failure for a text slot over the render budget', async () => {
+  // Overlapping hashed revision keys: pre-fix, toDelta() materialized
+  // runs x keys; now the render throws early and only this room fails.
+  const storage = makeStorage();
+  let wrote = false;
+  storage.writeRoom = async () => { wrote = true; };
+  const roomHealth = new Map();
+  const db = new SecWriterDatabase({ storage, roomHealth, maxDocBytes: 8 * 1024 * 1024, log: { warn() {}, error() {} } });
+  const ydoc = new Y.Doc();
+  seedRoomFromBlocks(ydoc, [{ id: 'b1', type: 'txt', part: 1, depth: 0, html: 'x' }]);
+  const frag = new Y.XmlFragment();
+  ydoc.getMap('store').get('b1').set('html', frag);
+  const p = new Y.XmlElement('paragraph');
+  frag.insert(0, [p]);
+  const xt = new Y.XmlText();
+  p.insert(0, [xt]);
+  ydoc.transact(() => {
+    xt.insert(0, 'x'.repeat(100));
+    for (let i = 0; i < 100; i++) xt.format(i, 100 - i, { [`revisionAdd--${i}`]: {} });
+  });
+  const t0 = Date.now();
+  const ok = await db.store({ documentName: 'tenantA/room1', document: ydoc, state: Y.encodeStateAsUpdate(ydoc) });
+  assert.ok(Date.now() - t0 < 3000);
+  assert.equal(ok, false);
+  assert.equal(wrote, false);
+  assert.equal(roomHealth.get('tenantA/room1').persistFailures, 1);
+});
+
 test('store increments roomHealth.persistFailures on writeRoom error', async () => {
   const storage = makeStorage();
   storage.writeRoom = async () => { throw new Error('S3 down'); };

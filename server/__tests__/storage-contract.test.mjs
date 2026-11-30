@@ -608,12 +608,12 @@ for (const { name, factory } of BACKENDS) {
         const ydoc = buildV1Doc(3);
         const yStore = ydoc.getMap('store');
         const badSlot = yStore.get('n2').get('html');
-        const orig = badSlot.toDelta.bind(badSlot);
-        badSlot.toDelta = () => { throw new Error('synthetic per-block fault'); };
+        const origStart = badSlot._start;
+        Object.defineProperty(badSlot, '_start', { configurable: true, get() { throw new Error('synthetic per-block fault'); } });
 
         const coord = createMigrationCoordinator({ storage: backend });
         const result = await coord.ensureMigrated(`${T}/mig-partial`, ydoc);
-        badSlot.toDelta = orig;
+        Object.defineProperty(badSlot, '_start', { configurable: true, enumerable: true, writable: true, value: origStart });
 
         assert.strictEqual(result.archived, true);
         assert.strictEqual(result.migrationPartial, true);
