@@ -97,4 +97,62 @@ describe('http-handler error boundary', () => {
       await new Promise((r) => plainServer.close(r));
     }
   });
+
+  it('oversized JSON bodies get 413 and the server stops reading, with and without a token', async () => {
+    const jwt = require('jsonwebtoken');
+    const { createAuthJwt } = require('../auth/auth-jwt.cjs');
+    const secret = 'json-body-cap-secret';
+    // Any storage access means the body was accepted and handed to the route.
+    const touched = [];
+    const storage = new Proxy({}, { get: (_t, k) => async () => { touched.push(k); return null; } });
+    const noAuth = await startServer({ storage });
+    const jwtAuth = await startServer({ storage, authProvider: createAuthJwt({ secret }) });
+    // Valid token, foreign tenant, no room membership.
+    const token = jwt.sign({ sub: 'outsider', tenant: 'other' }, secret, { algorithm: 'HS256' });
+    const TOTAL = 64 * 1024 * 1024;
+    const chunk = Buffer.from('[1,'.repeat(16 * 1024));
+    const send = (port, method, path, auth) => new Promise((resolve) => {
+      let raw = '';
+      let written = 0;
+      let done = false;
+      const sock = net.connect(port, '127.0.0.1');
+      const finish = () => { if (!done) { done = true; sock.destroy(); resolve({ raw, written }); } };
+      sock.setEncoding('utf8');
+      sock.on('data', (d) => { raw += d; });
+      sock.on('close', finish);
+      sock.on('error', finish);
+      sock.on('connect', () => {
+        sock.write(`${method} ${path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n`
+          + `${auth ? `Authorization: Bearer ${auth}\r\n` : ''}Content-Length: ${TOTAL}\r\n\r\n`);
+        const pump = () => {
+          while (!done && written < TOTAL) {
+            written += chunk.length;
+            if (!sock.write(chunk)) { sock.once('drain', pump); return; }
+          }
+        };
+        pump();
+      });
+    });
+    try {
+      for (const [server, auth] of [[noAuth, null], [jwtAuth, token]]) {
+        const { port } = server.address();
+        for (const [method, path] of [['POST', '/rooms'], ['PATCH', '/rooms/r1'], ['PATCH', '/rooms/r1/share']]) {
+          const { raw, written } = await send(port, method, path, auth);
+          assert.equal(statusOf(raw), 413, `${method} ${path} auth=${!!auth}`);
+          assert.ok(written < TOTAL / 4, `${method} ${path}: server kept reading (${written} bytes sent)`);
+        }
+      }
+      assert.deepEqual(touched, [], 'no route logic ran on an oversized body');
+      // Small bodies still reach the route.
+      const body = '{"id":"r1"}';
+      const ok = await rawRequest(noAuth.address().port,
+        `POST /rooms HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
+      assert.equal(statusOf(ok), 201);
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(unhandled, []);
+    } finally {
+      await new Promise((r) => noAuth.close(r));
+      await new Promise((r) => jwtAuth.close(r));
+    }
+  });
 });

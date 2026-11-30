@@ -158,6 +158,36 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
   }
   const guarded = (res, fn) => () => fn().catch(err => failRequest(res, err));
 
+  // JSON control bodies (POST /rooms, PATCH /rooms/:id, PATCH /rooms/:id/share)
+  // carry one id, title or subject. Count bytes while streaming and stop at the
+  // cap, so an over-limit body is never concatenated or parsed. Room
+  // authorization runs after the body arrives, so without this any token holder
+  // (anyone under auth=none) could make the shared process buffer an unbounded
+  // body. Same shape as the upload route's maxDocBytes guard.
+  const MAX_JSON_BODY_BYTES = 16 * 1024;
+  function readJsonBody(req, res, onBody) {
+    const chunks = [];
+    let size = 0;
+    let aborted = false;
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      size += chunk.length;
+      if (size > MAX_JSON_BODY_BYTES) {
+        aborted = true;
+        chunks.length = 0;
+        res.writeHead(413, { 'Content-Type': 'text/plain' });
+        res.end(`Request body exceeds ${MAX_JSON_BODY_BYTES} byte limit`);
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', guarded(res, async () => {
+      if (aborted) return;
+      await onBody(Buffer.concat(chunks).toString('utf-8'));
+    }));
+  }
+
   const handleRequest = async (req, res) => {
     // CORS — default wildcard for dev; restrict via SIM_COLLAB_ORIGIN in production
     res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
@@ -448,11 +478,9 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
 
     // POST /rooms — create a new room
     if (url.pathname === '/rooms' && req.method === 'POST') {
-      const chunks = [];
-      req.on('data', c => chunks.push(c));
-      req.on('end', guarded(res, async () => {
+      readJsonBody(req, res, async (raw) => {
         try {
-          const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+          const body = JSON.parse(raw);
           const rawId = body && body.id;
           if (!rawId || typeof rawId !== 'string') {
             res.writeHead(400, { 'Content-Type': 'text/plain' });
@@ -521,7 +549,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           res.writeHead(500, { 'Content-Type': 'text/plain' });
           res.end(`Create room failed: ${err.message}`);
         }
-      }));
+      });
       return;
     }
 
@@ -581,15 +609,13 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
     const shareMatch = url.pathname.match(/^\/rooms\/([^/]+)\/share$/);
     if (shareMatch && req.method === 'PATCH') {
       const roomId = shareMatch[1];
-      const chunks = [];
-      req.on('data', c => chunks.push(c));
-      req.on('end', guarded(res, async () => {
+      readJsonBody(req, res, async (raw) => {
         try {
           const tenant = resolveTenant(req);
           const dec = await authorize({ authProvider, storage, user: req.user, roomId, action: ACTION.SHARE });
           if (denied(res, dec)) return;
 
-          const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+          const body = JSON.parse(raw);
           const action = body && body.action;
           const role = body && body.role;
           const rawEmail = body && body.email;
@@ -715,7 +741,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           res.writeHead(500, { 'Content-Type': 'text/plain' });
           res.end(`Share failed: ${err.message}`);
         }
-      }));
+      });
       return;
     }
 
@@ -723,11 +749,9 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
     const patchMatch = url.pathname.match(/^\/rooms\/([^/]+)$/);
     if (patchMatch && req.method === 'PATCH') {
       const roomId = patchMatch[1];
-      const chunks = [];
-      req.on('data', c => chunks.push(c));
-      req.on('end', guarded(res, async () => {
+      readJsonBody(req, res, async (raw) => {
         try {
-          const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+          const body = JSON.parse(raw);
           const tenant = resolveTenant(req);
           const touchesLock = body.locked !== undefined || body.lockedBy !== undefined || body.lockedByName !== undefined;
           // #239: lock fields are owner-only (LOCK_ADMIN); other settings
@@ -792,7 +816,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           res.writeHead(500, { 'Content-Type': 'text/plain' });
           res.end(`Patch room failed: ${err.message}`);
         }
-      }));
+      });
       return;
     }
 
