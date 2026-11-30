@@ -187,11 +187,13 @@ function populateYXmlFragmentFromDelta(yXml, delta, { blockId, log }) {
 
   const para = new Y.XmlElement('paragraph');
   yXml.push([para]);
-  // Append after the last child: push() walks the child list from the start
-  // on every call, which made one block with many runs O(runs^2).
-  let last = null;
-  const append = (node) => { para.insertAfter(last, [node]); last = node; };
 
+  // Children are collected and inserted with ONE para.insert: Y.XmlElement
+  // has no search-marker index, so a push per child walks the whole list
+  // each time (quadratic in line breaks). Text goes in after the batch
+  // insert so each YXmlText is attached when it receives its attrs.
+  const children = [];
+  const runs = [];
   for (const item of delta) {
     if (!item || typeof item.insert !== 'string') {
       // Non-string inserts (embeds) are not part of the SecWriter schema —
@@ -212,18 +214,55 @@ function populateYXmlFragmentFromDelta(yXml, delta, { blockId, log }) {
     for (let i = 0; i < parts.length; i++) {
       if (parts[i].length > 0) {
         const yt = new Y.XmlText();
-        append(yt);
-        // Insert AFTER append so the YXmlText is attached and the formatting
-        // attributes integrate cleanly.
-        const hasAttrs = Object.keys(ypmAttrs).length > 0;
-        if (hasAttrs) yt.insert(0, parts[i], ypmAttrs);
-        else yt.insert(0, parts[i]);
+        children.push(yt);
+        runs.push([yt, parts[i], ypmAttrs]);
       }
       if (i < parts.length - 1) {
-        append(new Y.XmlElement('hard_break'));
+        children.push(new Y.XmlElement('hard_break'));
       }
     }
   }
+  if (children.length > 0) para.insert(0, children);
+  for (const [yt, text, attrs] of runs) {
+    if (Object.keys(attrs).length > 0) yt.insert(0, text, attrs);
+    else yt.insert(0, text);
+  }
+}
+
+// Upper bound on the nodes populateYXmlFragmentFromDelta creates for a
+// delta: the paragraph, then per string insert one hard_break per `\n` plus
+// at most one text run per piece. Linear in the delta size. Counting the
+// paragraph makes the room cap also bound the block count.
+function deltaChildBound(delta) {
+  let n = 1;
+  if (!Array.isArray(delta)) return n;
+  for (const item of delta) {
+    if (!item || typeof item.insert !== 'string') continue;
+    let i = -1;
+    while ((i = item.insert.indexOf('\n', i + 1)) !== -1) n += 2;
+    n += 1;
+  }
+  return n;
+}
+
+// Structural caps on migration output, so one block (or room) full of line
+// breaks (or blocks) cannot allocate an unbounded number of Y nodes. Over
+// 10x the UFGS_M corpus maxima (450 in one block, 4661 in one section). A
+// block over the cap keeps its Y.Text and the room goes migrationPartial;
+// uploads over the cap are rejected before seeding (http-handler.cjs).
+const MAX_BLOCK_CHILDREN = 10000;
+const MAX_ROOM_CHILDREN = 50000;
+
+// True when the deltas (one per block) would exceed either cap.
+function exceedsMigrationLimits(deltas) {
+  let total = 0;
+  for (const delta of deltas) {
+    const n = deltaChildBound(delta);
+    if (n > MAX_BLOCK_CHILDREN) return true;
+    total += n;
+    if (total > MAX_ROOM_CHILDREN) return true;
+  }
+  return false;
 }
 
 /**
@@ -307,6 +346,7 @@ function migrateRoom(ydoc, options = {}) {
   let migratedCount = 0;
   let skippedCount = 0;
   let partial = false;
+  let roomChildren = 0;
 
   ydoc.transact(() => {
     const blockIds = Array.from(yStore.keys());
@@ -331,6 +371,11 @@ function migrateRoom(ydoc, options = {}) {
         // the yMap — the original Y.Text stays in place and migrationPartial
         // is set without leaving an empty Y.XmlFragment behind.
         const delta = readYTextDelta(yHtml);
+        const childBound = deltaChildBound(delta);
+        if (childBound > MAX_BLOCK_CHILDREN || roomChildren + childBound > MAX_ROOM_CHILDREN) {
+          throw new Error('block exceeds migration size limit');
+        }
+        roomChildren += childBound;
 
         // Attach a fresh Y.XmlFragment to the yMap and populate in place
         // so child inserts integrate through the live Y.Doc rather than
@@ -493,6 +538,7 @@ module.exports = {
   buildYXmlFragmentFromYText,
   populateYXmlFragmentFromYText,
   populateYXmlFragmentFromDelta,
+  exceedsMigrationLimits,
   readYTextDelta,
   mapYTextAttrsToYpmMarks,
   createMigrationCoordinator,

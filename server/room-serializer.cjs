@@ -239,10 +239,9 @@ function seedRoomFromBlocks(ydoc, blocks) {
   ydoc.transact(() => {
     yOrder.delete(0, yOrder.length);
     for (const id of Array.from(yStore.keys())) yStore.delete(id);
-    for (const b of blocks) {
-      yStore.set(b.id, blockToYMap(b));
-      yOrder.push([b.id]);
-    }
+    for (const b of blocks) yStore.set(b.id, blockToYMap(b));
+    // One push: a push per id is quadratic in block count inside a transaction.
+    yOrder.push(blocks.map((b) => b.id));
     // Clear migration sentinels so the broker re-runs and converts the
     // newly-seeded Y.Text slots to Y.XmlFragment on the next WS upgrade.
     yMeta.delete(SCHEMA_VERSION_KEY);

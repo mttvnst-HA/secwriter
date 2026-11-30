@@ -13,7 +13,7 @@
 // creates Y.Map/Y.Text from the ESM Yjs copy, which fails instanceof checks
 // against CJS Y.Docs. room-serializer uses the same CJS Yjs as the server.
 const { seedRoomFromBlocks } = require('./room-serializer.cjs');
-const { migrateRoom } = require('./migrate-pm-substrate.cjs');
+const { migrateRoom, exceedsMigrationLimits } = require('./migrate-pm-substrate.cjs');
 const { log } = require('./logger.cjs');
 const { sanitize, PUBLIC_TENANT, buildCompositeDocName } = require('./storage-shared.cjs');
 const { authorize, checkPrincipal, roleOf, ACTION, GRANTABLE_ROLES,
@@ -290,6 +290,13 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           if (!blocks || blocks.length === 0) {
             res.writeHead(400, { 'Content-Type': 'text/plain' });
             res.end('Failed to parse SEC file — no blocks extracted');
+            return;
+          }
+          // Structural cap (line breaks per block, nodes and blocks per room)
+          // so seeding and the inline migrateRoom below stay bounded.
+          if (exceedsMigrationLimits(blocks.map((b) => [{ insert: b.html }]))) {
+            res.writeHead(413, { 'Content-Type': 'text/plain' });
+            res.end('File exceeds structural limits (too many line breaks or blocks)');
             return;
           }
 
