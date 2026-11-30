@@ -284,6 +284,9 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
       let totalSize = 0;
       let aborted = false;
       req.on('data', (chunk) => {
+        // Chunks already buffered can still be emitted after req.destroy();
+        // a second writeHead here would throw outside any try/catch.
+        if (aborted) return;
         totalSize += chunk.length;
         if (totalSize > maxDocBytes) {
           aborted = true;
