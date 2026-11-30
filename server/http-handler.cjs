@@ -15,10 +15,38 @@
 const { seedRoomFromBlocks } = require('./room-serializer.cjs');
 const { migrateRoom } = require('./migrate-pm-substrate.cjs');
 const { log } = require('./logger.cjs');
+const { Parser: XmlTokenParser } = require('htmlparser2');
 const { sanitize, PUBLIC_TENANT, buildCompositeDocName } = require('./storage-shared.cjs');
 const { authorize, checkPrincipal, roleOf, ACTION, GRANTABLE_ROLES,
   resolveRole, pendingInviteTtlMs, normalizeEmail, isValidEmailShape, isSafeAclKey, isPendingExpired,
   exceedsAclByteCap, MAX_PENDING_INVITES } = require('./auth/authorize.cjs');
+
+// Deepest element nesting an uploaded .SEC may have. The 689
+// reference/UFGS_M files nest at most 17 deep.
+const MAX_SEC_NESTING_DEPTH = 64;
+
+/**
+ * Reject an upload whose elements nest deeper than MAX_SEC_NESTING_DEPTH
+ * before it reaches the DOM. linkedom builds its tree with htmlparser2, whose
+ * open-element stack costs O(depth) per tag, so a deep chain is quadratic
+ * before parseSEC runs; parseSEC's recursive walkers also need the bound.
+ * This pass uses the same tokenizer and options as linkedom's XML parse, so
+ * its depth is the depth of the tree linkedom would build, and it aborts
+ * as soon as the limit is crossed, keeping the stack (and the cost) bounded.
+ */
+function assertSecNestingDepth(xml) {
+  let depth = 0;
+  const tokenizer = new XmlTokenParser({
+    onopentag() {
+      if (++depth > MAX_SEC_NESTING_DEPTH) {
+        throw new Error(`elements nested more than ${MAX_SEC_NESTING_DEPTH} levels deep`);
+      }
+    },
+    onclosetag() { depth--; },
+  }, { lowerCaseAttributeNames: false, decodeEntities: true, xmlMode: true });
+  tokenizer.write(xml);
+  tokenizer.end();
+}
 
 /**
  * @param {Object} deps
@@ -286,7 +314,17 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           const secContent = decodeWindows1252(body);
 
           const { parseSEC } = await import('../src/lib/sec-parser.js');
-          const blocks = parseSEC(secContent);
+          // A file the parser rejects (malformed XML, DOCTYPE, over-deep
+          // nesting) is a client error, not a server failure.
+          let blocks;
+          try {
+            assertSecNestingDepth(secContent);
+            blocks = parseSEC(secContent);
+          } catch (err) {
+            res.writeHead(400, { 'Content-Type': 'text/plain' });
+            res.end(`Failed to parse SEC file: ${err.message}`);
+            return;
+          }
           if (!blocks || blocks.length === 0) {
             res.writeHead(400, { 'Content-Type': 'text/plain' });
             res.end('Failed to parse SEC file — no blocks extracted');
