@@ -55,6 +55,11 @@ const { promotePending } = require('./promote-pending.cjs');
 // client fill the disk. Persisted snapshot is rejected on both read and
 // write if it exceeds this.
 const MAX_DOC_BYTES = 8 * 1024 * 1024;
+// Largest WS message accepted. The biggest legitimate frame is a sync step 2
+// carrying a full doc state, which flush already refuses above MAX_DOC_BYTES;
+// 2x leaves room for framing. Without it ws defaults to 100 MiB per message,
+// buffered before onAuthenticate runs. Oversize frames close with 1009.
+const MAX_WS_MESSAGE_BYTES = 2 * MAX_DOC_BYTES;
 
 const DEBOUNCE_MS = 500;
 
@@ -491,7 +496,7 @@ function createCollabServer(config) {
       // before unload.
       unloadImmediately: false,
     });
-    const hwss = new WebSocketServer({ noServer: true });
+    const hwss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_MESSAGE_BYTES });
     // An unhandled 'error' on a ws WebSocketServer (or a per-connection socket,
     // below) is an EventEmitter throw → uncaught exception → process crash. The
     // bundled Hocuspocus `Server` wires these internally; this manual noServer
@@ -783,7 +788,7 @@ function startFromEnv() {
   return server;
 }
 
-module.exports = { createCollabServer, startFromEnv, MAX_DOC_BYTES };
+module.exports = { createCollabServer, startFromEnv, MAX_DOC_BYTES, MAX_WS_MESSAGE_BYTES };
 
 if (require.main === module) {
   startFromEnv();
