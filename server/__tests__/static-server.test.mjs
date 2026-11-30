@@ -4,6 +4,7 @@ import { describe, it, before, after } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
+import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -105,5 +106,23 @@ describe('static SPA server', () => {
       const body = await r.text();
       assert.notEqual(body, 'SECRET', p);
     }
+  });
+
+  it('an unparseable request target is a 400 and the server keeps serving', async () => {
+    const { port } = new URL(base);
+    for (const target of ['//', '/\\']) {
+      const raw = await new Promise((resolve, reject) => {
+        const sock = net.connect(Number(port), '127.0.0.1', () =>
+          sock.write(`GET ${target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`));
+        let buf = '';
+        sock.setEncoding('utf8');
+        sock.on('data', (d) => { buf += d; });
+        sock.on('close', () => resolve(buf));
+        sock.on('error', reject);
+      });
+      assert.match(raw, /^HTTP\/1\.1 400 /, target);
+    }
+    assert.equal(child.exitCode, null, 'server process must still be running');
+    assert.equal((await get(`${base}/`)).status, 200);
   });
 });

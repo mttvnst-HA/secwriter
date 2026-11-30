@@ -142,7 +142,23 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
     res.end(JSON.stringify({ error: 'Room is locked', lockedBy: lockedBy || null }));
   }
 
-  return async (req, res) => {
+  // Error boundary for the async listener and its async req.on('end')
+  // callbacks. A rejection there is otherwise unhandled, which terminates the
+  // process and drops every tenant's live WebSocket sessions.
+  function failRequest(res, err) {
+    try {
+      log.error('http.unhandled', { err: err && err.message });
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end('Internal Server Error');
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+    } catch { /* last resort: never rethrow */ }
+  }
+  const guarded = (res, fn) => () => fn().catch(err => failRequest(res, err));
+
+  const handleRequest = async (req, res) => {
     // CORS — default wildcard for dev; restrict via SIM_COLLAB_ORIGIN in production
     res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
@@ -165,7 +181,16 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
       }
     }
 
-    const url = new URL(req.url, `http://${req.headers.host}`);
+    // Constant base: the client-supplied Host header must not affect parsing.
+    // Targets such as `//` or `/\` still fail WHATWG parsing -> 400.
+    let url;
+    try {
+      url = new URL(req.url, 'http://localhost');
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      res.end('Bad Request');
+      return;
+    }
 
     // GET /health — unauthenticated health probe
     if (url.pathname === '/health' && req.method === 'GET') {
@@ -239,7 +264,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
         }
         chunks.push(chunk);
       });
-      req.on('end', async () => {
+      req.on('end', guarded(res, async () => {
         if (aborted) return;
         try {
           const tenant = resolveTenant(req);
@@ -316,7 +341,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           res.writeHead(500, { 'Content-Type': 'text/plain' });
           res.end(`Upload failed: ${err.message}`);
         }
-      });
+      }));
       return;
     }
 
@@ -418,7 +443,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
     if (url.pathname === '/rooms' && req.method === 'POST') {
       const chunks = [];
       req.on('data', c => chunks.push(c));
-      req.on('end', async () => {
+      req.on('end', guarded(res, async () => {
         try {
           const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
           const rawId = body && body.id;
@@ -489,7 +514,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           res.writeHead(500, { 'Content-Type': 'text/plain' });
           res.end(`Create room failed: ${err.message}`);
         }
-      });
+      }));
       return;
     }
 
@@ -551,7 +576,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
       const roomId = shareMatch[1];
       const chunks = [];
       req.on('data', c => chunks.push(c));
-      req.on('end', async () => {
+      req.on('end', guarded(res, async () => {
         try {
           const tenant = resolveTenant(req);
           const dec = await authorize({ authProvider, storage, user: req.user, roomId, action: ACTION.SHARE });
@@ -683,7 +708,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           res.writeHead(500, { 'Content-Type': 'text/plain' });
           res.end(`Share failed: ${err.message}`);
         }
-      });
+      }));
       return;
     }
 
@@ -693,7 +718,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
       const roomId = patchMatch[1];
       const chunks = [];
       req.on('data', c => chunks.push(c));
-      req.on('end', async () => {
+      req.on('end', guarded(res, async () => {
         try {
           const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
           const tenant = resolveTenant(req);
@@ -760,7 +785,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           res.writeHead(500, { 'Content-Type': 'text/plain' });
           res.end(`Patch room failed: ${err.message}`);
         }
-      });
+      }));
       return;
     }
 
@@ -870,6 +895,8 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('Not found');
   };
+
+  return (req, res) => handleRequest(req, res).catch(err => failRequest(res, err));
 }
 
 module.exports = { createHttpHandler };
