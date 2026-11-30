@@ -390,6 +390,34 @@ describe('migrateRoom — adversarial fixtures (Q31/E6)', () => {
     // Server log warn for the dropped mark.
     const warns = log.events.filter(([level, e]) => level === 'warn' && e === 'migrate.unknown-mark');
     assert.strictEqual(warns.length, 1);
+
+    // Log-volume bound: a huge unknown value on many runs, across blocks,
+    // yields a capped number of clipped warnings plus one suppressed count.
+    const big = 'x'.repeat(1_000_000);
+    const ydoc2 = new Y.Doc();
+    const yStore2 = ydoc2.getMap('store');
+    ydoc2.transact(() => {
+      for (let b = 0; b < 3; b++) {
+        const yMap = new Y.Map();
+        const yText = new Y.Text();
+        for (let i = 0; i < 500; i++) {
+          yText.insert(yText.length, 'a', { mark: big });
+          yText.insert(yText.length, 'b', { revision: big });
+        }
+        yMap.set('html', yText);
+        yStore2.set(`${big}${b}`, yMap);
+      }
+    });
+    const log2 = makeRecorderLog();
+    const result2 = migrateRoom(ydoc2, { log: log2 });
+    assert.strictEqual(result2.migrationPartial, false);
+    const itemWarns = log2.events.filter(([, e]) => e === 'migrate.unknown-mark' || e === 'migrate.unknown-revision');
+    assert.strictEqual(itemWarns.length, 40); // 20 per event
+    for (const [, , ctx] of itemWarns) {
+      assert.ok(ctx.kind.length <= 70 && ctx.roomBlock.length <= 70);
+    }
+    const suppressed = log2.events.filter(([, e]) => e === 'migrate.warnings-suppressed');
+    assert.deepStrictEqual(suppressed.map(([, , ctx]) => ctx.count), [3 * 1000 - 40]);
   });
 
   it('a corrupt-Y.Text-like input (toDelta throws) surfaces a uniform error from buildYXmlFragmentFromYText', () => {
@@ -409,11 +437,19 @@ describe('migrateRoom — adversarial fixtures (Q31/E6)', () => {
     const ydoc = buildV1Doc(3);
     const yStore = ydoc.getMap('store');
     const badYText = yStore.get('n2').get('html');
+    // Exhaust the unknown-mark budget in n1 (migrated before n2): the
+    // block-failed warning must still be logged on its own budget.
+    ydoc.transact(() => {
+      const t = yStore.get('n1').get('html');
+      for (let i = 0; i < 30; i++) t.insert(t.length, i % 2 ? 'a' : 'b', { mark: `fake${i}` });
+    });
     const origToDelta = badYText.toDelta.bind(badYText);
     badYText.toDelta = () => { throw new Error('boom'); };
 
     const log = makeRecorderLog();
     const result = migrateRoom(ydoc, { log });
+    const failed = log.events.filter(([, e]) => e === 'migrate.block-failed');
+    assert.deepStrictEqual(failed.map(([, , ctx]) => ctx.blockId), ['n2']);
 
     // Restore so destroy doesn't hit the patched method.
     badYText.toDelta = origToDelta;
