@@ -158,4 +158,36 @@ describe('http-handler error boundary', () => {
       await new Promise((r) => jwtAuth.close(r));
     }
   });
+
+  it('an oversized upload never writes its 413 twice when buffered chunks follow req.destroy()', async () => {
+    const uncaught = [];
+    const onUncaught = (err) => { uncaught.push(err); };
+    process.on('uncaughtException', onUncaught);
+    // A slow token check queues several body chunks before the route's data
+    // listener attaches; a small cap makes the first queued chunk overflow.
+    const slowAuth = {
+      requiresAuth: false,
+      extractToken: () => 'tok',
+      validateToken: () => new Promise((r) => setTimeout(() => r(null), 50)),
+    };
+    const server = await startServer({ storage: {}, authProvider: slowAuth, maxDocBytes: 1024 });
+    try {
+      await new Promise((resolve) => {
+        const sock = net.connect(server.address().port, '127.0.0.1', () => {
+          sock.write('POST /rooms/r1/upload HTTP/1.1\r\nHost: x\r\nContent-Length: 4000000\r\n\r\n');
+          for (let i = 0; i < 60; i++) sock.write(Buffer.alloc(64 * 1024));
+        });
+        sock.on('data', () => {}); // read, so the server's close is observed
+        sock.on('error', () => {});
+        sock.on('close', resolve);
+      });
+      await new Promise((r) => setTimeout(r, 100));
+      assert.deepEqual(uncaught.map((e) => e.code || e.message), []);
+      const ok = await rawRequest(server.address().port, 'GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
+      assert.equal(statusOf(ok), 200);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+      await new Promise((r) => server.close(r));
+    }
+  });
 });
