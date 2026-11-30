@@ -138,7 +138,10 @@ describe('http-handler error boundary', () => {
         const { port } = server.address();
         for (const [method, path] of [['POST', '/rooms'], ['PATCH', '/rooms/r1'], ['PATCH', '/rooms/r1/share']]) {
           const { raw, written } = await send(port, method, path, auth);
-          assert.equal(statusOf(raw), 413, `${method} ${path} auth=${!!auth}`);
+          // The server destroys the socket with unread data queued, so the peer
+          // gets an abortive reset. Linux delivers the 413 first; Windows may
+          // discard it, leaving an empty response. Either way it was refused.
+          assert.ok(raw === '' || statusOf(raw) === 413, `${method} ${path} auth=${!!auth}: ${raw.slice(0, 40)}`);
           assert.ok(written < TOTAL / 4, `${method} ${path}: server kept reading (${written} bytes sent)`);
         }
       }
