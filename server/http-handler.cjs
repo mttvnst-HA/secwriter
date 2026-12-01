@@ -25,6 +25,14 @@ const { authorize, checkPrincipal, roleOf, ACTION, GRANTABLE_ROLES,
 // reference/UFGS_M files nest at most 17 deep.
 const MAX_SEC_NESTING_DEPTH = 64;
 
+// GET /rooms lists peer-written meta. Only bounded strings are emitted: a
+// shared type would be stringified (unbounded toDelta) by displayName and the
+// JSON response. The cap matches the 16 KB JSON body that sets sectionTitle.
+const MAX_LISTING_META_CHARS = 16 * 1024;
+function listingMetaString(v) {
+  return typeof v === 'string' && v.length > 0 && v.length <= MAX_LISTING_META_CHARS ? v : null;
+}
+
 /**
  * Reject an upload whose elements nest deeper than MAX_SEC_NESTING_DEPTH
  * before it reaches the DOM. linkedom builds its tree with htmlparser2, whose
@@ -910,8 +918,8 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           if (liveDoc) {
             try {
               const yMeta = liveDoc.getMap('meta');
-              entry.sectionNumber = yMeta.get('sectionNumber') || null;
-              entry.sectionTitle = yMeta.get('sectionTitle') || null;
+              entry.sectionNumber = listingMetaString(yMeta.get('sectionNumber'));
+              entry.sectionTitle = listingMetaString(yMeta.get('sectionTitle'));
               entry.locked = !!yMeta.get('locked');
             } catch { /* ignore */ }
             if (typeof getActiveUsers === 'function') {
@@ -926,8 +934,8 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
                 try {
                   Y.applyUpdate(tempDoc, data.ydocBytes);
                   const yMeta = tempDoc.getMap('meta');
-                  entry.sectionNumber = yMeta.get('sectionNumber') || null;
-                  entry.sectionTitle = yMeta.get('sectionTitle') || null;
+                  entry.sectionNumber = listingMetaString(yMeta.get('sectionNumber'));
+                  entry.sectionTitle = listingMetaString(yMeta.get('sectionTitle'));
                   entry.locked = !!yMeta.get('locked');
                 } finally {
                   tempDoc.destroy();

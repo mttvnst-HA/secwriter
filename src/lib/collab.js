@@ -332,7 +332,7 @@ function yMapToBlock(yMap) {
   const block = {};
   for (const k of SCALAR_KEYS) {
     const v = yMap.get(k);
-    if (v !== undefined) block[k] = v;
+    if (isSafeScalar(v)) block[k] = v;
   }
   const yHtml = yMap.get('html');
   // Sub-PR 1d (#47, ADR-0006): the html slot can be either Y.XmlFragment
@@ -380,10 +380,47 @@ function yMapToBlock(yMap) {
   return block;
 }
 
-/** Snapshot a Y.Map<string, scalar> as a plain object. */
+// Peers choose the type of every Y.Map value. A shared type (e.g. Y.XmlText)
+// that reaches a template literal, join, comparison or JSON.stringify runs the
+// library's unbounded toString()/toJSON()/toDelta(), so values read for the
+// serializers keep only bounded primitives.
+export const MAX_SCALAR_STRING_CHARS = 64 * 1024;
+
+function isBoundedString(v) {
+  return typeof v === 'string' && v.length <= MAX_SCALAR_STRING_CHARS;
+}
+
+function isSafeScalar(v) {
+  return v === null || typeof v === 'boolean' || isBoundedString(v) ||
+    (typeof v === 'number' && Number.isFinite(v));
+}
+
+function boundedString(v) {
+  return isBoundedString(v) ? v : undefined;
+}
+
+function finiteNumber(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+/**
+ * Snapshot a Y.Map<string, scalar> as a plain object. Only bounded scalars are
+ * kept; `mta` is the one object value (NAME -> CONTENT strings).
+ */
 export function readYMeta(yMeta) {
   const out = {};
-  yMeta.forEach((value, key) => { out[key] = value; });
+  yMeta.forEach((value, key) => {
+    if (key === 'mta') {
+      if (!value || Object.getPrototypeOf(value) !== Object.prototype) return;
+      const mta = {};
+      for (const [name, content] of Object.entries(value)) {
+        if (isBoundedString(name) && isBoundedString(content)) mta[name] = content;
+      }
+      out[key] = mta;
+    } else if (isSafeScalar(value)) {
+      out[key] = value;
+    }
+  });
   return out;
 }
 
@@ -439,13 +476,13 @@ export function readComments(yComments) {
     if (!cMap || typeof cMap.get !== 'function') return;
     const entry = {
       id,
-      blockId: cMap.get('blockId'),
-      status: cMap.get('status') || 'open',
-      highlightText: cMap.get('highlightText') || '',
-      createdAt: cMap.get('createdAt') || 0,
-      authorId: cMap.get('authorId') || '',
-      authorName: cMap.get('authorName') || '',
-      authorColor: cMap.get('authorColor') || '',
+      blockId: boundedString(cMap.get('blockId')),
+      status: boundedString(cMap.get('status')) || 'open',
+      highlightText: boundedString(cMap.get('highlightText')) || '',
+      createdAt: finiteNumber(cMap.get('createdAt')) || 0,
+      authorId: boundedString(cMap.get('authorId')) || '',
+      authorName: boundedString(cMap.get('authorName')) || '',
+      authorColor: boundedString(cMap.get('authorColor')) || '',
       entries: [],
     };
     const entries = cMap.get('entries');
@@ -453,13 +490,13 @@ export function readComments(yComments) {
       entries.forEach((eMap) => {
         if (!eMap || typeof eMap.get !== 'function') return;
         entry.entries.push({
-          id: eMap.get('id') || '',
-          type: eMap.get('type') || 'reply',
-          authorId: eMap.get('authorId') || '',
-          authorName: eMap.get('authorName') || '',
-          authorColor: eMap.get('authorColor') || '',
-          text: eMap.get('text') || '',
-          ts: eMap.get('ts') || 0,
+          id: boundedString(eMap.get('id')) || '',
+          type: boundedString(eMap.get('type')) || 'reply',
+          authorId: boundedString(eMap.get('authorId')) || '',
+          authorName: boundedString(eMap.get('authorName')) || '',
+          authorColor: boundedString(eMap.get('authorColor')) || '',
+          text: boundedString(eMap.get('text')) || '',
+          ts: finiteNumber(eMap.get('ts')) || 0,
         });
       });
     }
