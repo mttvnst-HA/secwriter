@@ -17,6 +17,7 @@
 
 import * as Y from 'yjs';
 import { applyHtmlToYText, yTextToHtml } from './ytext-html.js';
+import { isTextSlot } from './slot-shape.js';
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -63,8 +64,10 @@ function entryToYMap(entry) {
  * @returns {string}
  */
 function readYTextField(yText) {
-  if (!(yText instanceof Y.Text)) return String(yText || '');
-  return yTextToHtml(yText);
+  // Duck-typed: on the server the CJS Y.Text fails `instanceof`. Never
+  // String() a peer value: Y.Xml* toString() runs an unbounded toDelta().
+  if (isTextSlot(yText)) return yTextToHtml(yText);
+  return typeof yText === 'string' ? yText : '';
 }
 
 // ---------------------------------------------------------------------------

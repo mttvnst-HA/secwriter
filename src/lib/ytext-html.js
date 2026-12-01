@@ -549,6 +549,9 @@ export function yTextToHtml(yText) {
   // This avoids e.g. <b>hello</b><b> world</b> when Yjs splits them.
   const merged = [];
   for (const delta of deltas) {
+    // Embeds come back as non-string inserts; coercing a shared type here
+    // would run its unbounded toString(). Skip them, as pmdoc-html.js does.
+    if (typeof delta.insert !== 'string') continue;
     const attrs = delta.attributes || null;
     const prev = merged[merged.length - 1];
     if (prev && attrsEqual(prev.attributes, attrs)) {
