@@ -366,6 +366,13 @@ function yTextToAttrList(yText) {
       if (raw[key]) cleaned[key] = raw[key];
     }
     const text = delta.insert;
+    if (typeof text !== 'string') {
+      // A peer's embed (JSON or a shared type) is one Y.Text position but not
+      // iterable text. Keep its slot with a char that never matches, so the
+      // diff deletes it (yTextToHtml never renders it) and positions stay put.
+      result.push({ char: null, attrs: cleaned });
+      continue;
+    }
     for (const char of text) {
       result.push({ char, attrs: cleaned });
     }
