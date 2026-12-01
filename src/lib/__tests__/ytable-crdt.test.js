@@ -152,3 +152,29 @@ describe('two-doc table cell merge', () => {
     expect(r1.rows[1][1].text).toBe(r2.rows[1][1].text);
   });
 });
+
+describe('cell text slot that is not a Y.Text', () => {
+  it('reads it as empty and skips edits to it without throwing', () => {
+    const { yMap } = makeTableYMap();
+    tableToYStructure(yMap, {
+      columns: 4,
+      rows: [[
+        { text: 'A', colspan: 1 }, { text: 'B', colspan: 1 },
+        { text: 'C', colspan: 1 }, { text: 'D', colspan: 1 },
+      ]],
+    });
+    // A peer replaces three cells' text slots with a string, a number and a Y.Map.
+    const cells = yMap.get('rows').get(0).toArray();
+    cells[0].set('text', '<img src=x onerror=alert(1)>');
+    cells[1].set('text', 7);
+    cells[2].set('text', new Y.Map());
+
+    expect(yStructureToTable(yMap).rows[0].map((c) => c.text)).toEqual(['', '', '', 'D']);
+
+    expect(() => applyTableCellEdits(yMap, [
+      { row: 0, cell: 0, html: 'x' }, { row: 0, cell: 1, html: 'y' },
+      { row: 0, cell: 2, html: 'z' }, { row: 0, cell: 3, html: 'D2' },
+    ])).not.toThrow();
+    expect(yStructureToTable(yMap).rows[0].map((c) => c.text)).toEqual(['', '', '', 'D2']);
+  });
+});

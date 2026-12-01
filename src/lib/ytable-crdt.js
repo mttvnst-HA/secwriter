@@ -16,6 +16,7 @@
 
 import * as Y from 'yjs';
 import { applyHtmlToYText, yTextToHtml, seedYTextFromHtml } from './ytext-html.js';
+import { isTextSlot } from './slot-shape.js';
 
 /**
  * Populate an attached Y.Map row with cells. yRow MUST already be attached
@@ -120,9 +121,11 @@ export function yStructureToTable(yMap) {
     const row = [];
     for (const yCell of yRow.toArray()) {
       if (!yCell || typeof yCell.get !== 'function') continue;
+      // A peer can store any value here; only a Y.Text is read (anything
+      // else made yTextToHtml throw and failed the whole room).
       const yText = yCell.get('text');
       const cell = {
-        text: yText ? yTextToHtml(yText) : '',
+        text: isTextSlot(yText) ? yTextToHtml(yText) : '',
         colspan: yCell.get('colspan') !== undefined ? yCell.get('colspan') : 1,
       };
       const styleId = yCell.get('styleId');
@@ -218,7 +221,7 @@ export function applyTableCellEdits(yMap, changes) {
     const yCell = cells[cell];
     if (!yCell) continue;
     const yText = yCell.get('text');
-    if (!yText) continue;
+    if (!isTextSlot(yText)) continue;
     applyHtmlToYText(yText, html || '');
   }
 }
