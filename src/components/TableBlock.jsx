@@ -2,20 +2,41 @@ import { useState, useRef, useCallback, useMemo } from "react";
 import { addRow, deleteRow, addColumn, deleteColumn, updateCell, mergeCellRight, splitCell } from "../lib/table-ops.js";
 import { NO_EXFIL_PROPS } from "../lib/no-exfil.js";
 import * as cm from "../lib/comments.js";
+import { normalizeHtml } from "../lib/ytext-html.js";
+
+// Cell text can come from a collaborator (a legacy JSON-string table slot
+// is passed through as-is) or an uploaded file, so it is re-rendered
+// through the Y.Text html path before it reaches innerHTML: known
+// formatting is kept, anything else is dropped and text is escaped.
+// Memoized (bounded in entries and entry size) because every render of
+// every table cell goes through here.
+const safeCellHtmlCache = new Map();
+const SAFE_CELL_HTML_CACHE_MAX = 2000;
+const SAFE_CELL_HTML_CACHE_MAX_CHARS = 2048;
+function safeCellHtml(text) {
+  if (typeof text !== "string" || text === "") return "";
+  let html = safeCellHtmlCache.get(text);
+  if (html === undefined) {
+    html = normalizeHtml(text);
+    if (text.length <= SAFE_CELL_HTML_CACHE_MAX_CHARS) {
+      if (safeCellHtmlCache.size >= SAFE_CELL_HTML_CACHE_MAX) safeCellHtmlCache.clear();
+      safeCellHtmlCache.set(text, html);
+    }
+  }
+  return html;
+}
 
 // Render the cell text, wrapping any substring matching a comment's
 // `highlightText` with `mark-comment` / `mark-comment-resolved`.
-// Cell text is rendered via `dangerouslySetInnerHTML` in the legacy code
-// path (to render `&nbsp;` for empty cells); when there are no comments
-// to overlay, we keep that path. When there are matching comments, we
-// fall back to React-managed text so the segments can be wrapped
-// without parsing the existing innerHTML — input is plain text from
-// `cellDraft`, so this is safe for the data we currently produce.
+// Without comments the cell renders as html via `dangerouslySetInnerHTML`
+// (safeCellHtml above; `&nbsp;` keeps empty cells sized). With matching
+// comments it falls back to React-managed text so the segments can be
+// wrapped without parsing the html.
 function renderCellContent(text, blockComments, activeCommentId) {
   const segs = cm.computeCommentSegments(text || '', blockComments);
   const hasComment = segs.some((s) => s.comment);
   if (!hasComment) {
-    return <span dangerouslySetInnerHTML={{ __html: text || "&nbsp;" }} />;
+    return <span dangerouslySetInnerHTML={{ __html: safeCellHtml(text) || "&nbsp;" }} />;
   }
   return (
     <span>

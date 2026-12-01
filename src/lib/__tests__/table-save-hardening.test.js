@@ -11,6 +11,8 @@ import { serializeSEC } from '../sec-serializer.js';
 import { parseSEC } from '../sec-parser.js';
 import { yBlocksToArray } from '../collab.js';
 import { yStructureToTable } from '../ytable-crdt.js';
+import { normalizeHtml, seedYTextFromHtml, yTextToHtml } from '../ytext-html.js';
+import { stripTags } from '../html-text.js';
 
 const META = { sectionNumber: '31 00 00', sectionTitle: 'TEST', date: '01/24' };
 
@@ -94,7 +96,7 @@ describe('table save hardening', () => {
     expect(blocksFrom({ table: '{"columns":1e9,"rows":[[{"text":"A","colspan":1}]]}' })[0].table.columns)
       .toBe(256);
     expect(blocksFrom({ table: '{"columns":"1e9","rows":[]}' })[0].table.columns).toBe(0);
-    expect(blocksFrom({ table: '5' })[0].table).toBe(5);
+    expect(blocksFrom({ table: '5' })[0].table).toBeUndefined();
 
     // .SEC file.
     const parsed = parseSEC(`<SEC><PRT><TAB><WBK><TDA COLUMNCOUNT="1000000000" ROWCOUNT="1">
@@ -115,6 +117,54 @@ describe('table save hardening', () => {
     const xml = serializeSEC([bad, mixed], META);
     expect(xml).toContain('<RID>R1</RID>');
     expect(xml).toContain('<RTL>T2</RTL>');
+  });
+
+  it('normalizes the shape of a legacy JSON-string table slot', () => {
+    const raw = '<b>bold</b> A&amp;B';
+    const [block] = blocksFrom({
+      table: JSON.stringify({
+        columns: 2,
+        rows: [
+          [{ text: raw, colspan: 1 }, { text: 7, colspan: 2 }],
+          5,
+          [null, 'x', { text: 'c', colspan: '2', styleId: 's1' }],
+        ],
+        colWidths: 'x',
+        rowHeights: [1, 2],
+        styles: [1],
+      }),
+    });
+    expect(block.table).toEqual({
+      columns: 2,
+      rows: [
+        [{ text: raw, colspan: 1 }, { text: '', colspan: 2 }],
+        [],
+        [{ text: 'c', colspan: 1, styleId: 's1' }],
+      ],
+      rowHeights: [1, 2],
+    });
+    expect(blocksFrom({ table: '{"rows":{}}' })[0].table.rows).toEqual([]);
+  });
+
+  it('normalizeHtml keeps known formatting, drops other markup and matches the Y.Text path', () => {
+    const out = normalizeHtml('<img src=x onerror=alert(1)>A&amp;B <b>bold</b><script>x()</script>');
+    expect(out).not.toMatch(/<img|<script/);
+    expect(out).toContain('A&amp;B');
+    expect(out).toContain('bold</b>');
+
+    // Same visible text a Y.Text cell shows, and a re-render is stable.
+    for (const html of [
+      '<img src=x onerror=alert(1)>A&amp;B <b>bold</b>',
+      '<span class="mark-rid">ASTM</span> <i>it</i><br>next',
+      'a < b & c',
+    ]) {
+      const doc = new Y.Doc();
+      const yText = new Y.Text();
+      doc.getMap('m').set('t', yText);
+      seedYTextFromHtml(yText, html);
+      expect(stripTags(normalizeHtml(html))).toBe(stripTags(yTextToHtml(yText)));
+      expect(normalizeHtml(normalizeHtml(html))).toBe(normalizeHtml(html));
+    }
   });
 });
 

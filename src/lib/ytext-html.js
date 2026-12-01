@@ -544,7 +544,36 @@ export function yTextToHtml(yText) {
   // known keys only. Throws TextDeltaBudgetError over the caps.
   const deltas = readTextDelta(yText, isLegacyKey);
   if (!deltas || deltas.length === 0) return '';
+  return deltasToHtml(deltas);
+}
 
+/**
+ * Re-render HTML through the same parse → {char, attrs} → render path a
+ * Y.Text slot takes (seedYTextFromHtml then yTextToHtml), without a Y.Doc.
+ * Known formatting survives; any other markup is dropped and all text is
+ * escaped, so the result is safe for innerHTML. HTML that fails to parse
+ * becomes '' (seedYTextFromHtml seeds nothing in that case).
+ *
+ * @param {string} html
+ * @returns {string}
+ */
+export function normalizeHtml(html) {
+  let tuples;
+  try {
+    tuples = htmlToAttrList(html || '');
+  } catch {
+    return '';
+  }
+  return deltasToHtml(tuples.map((t) => ({ insert: t.char, attributes: t.attrs })));
+}
+
+/**
+ * Render { insert, attributes } runs to HTML, merging adjacent runs with
+ * identical attributes. Text is escaped.
+ * @param {Array<{insert: string, attributes?: object}>} deltas
+ * @returns {string}
+ */
+function deltasToHtml(deltas) {
   // Merge adjacent deltas with identical attributes before rendering.
   // This avoids e.g. <b>hello</b><b> world</b> when Yjs splits them.
   const merged = [];

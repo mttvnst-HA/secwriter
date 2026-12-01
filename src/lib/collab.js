@@ -296,6 +296,37 @@ function normalizeLegacyRef(v) {
   };
 }
 
+const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+/**
+ * Coerce a parsed legacy table to the shape yStructureToTable returns:
+ * bounded `columns`, rows as arrays of { text, colspan, styleId? } with
+ * string text, and only well-formed colWidths / rowHeights / styles.
+ * Non-object input yields undefined (no table). Cell text is kept as-is so
+ * exports keep it; TableBlock makes it safe at its innerHTML sink.
+ */
+function normalizeLegacyTable(v) {
+  if (!isPlainObject(v)) return undefined;
+  const rows = Array.isArray(v.rows) ? v.rows : [];
+  const table = {
+    columns: clampColumns(v.columns),
+    rows: rows.map((row) => (Array.isArray(row) ? row : [])
+      .filter(isPlainObject)
+      .map((c) => {
+        const cell = {
+          text: typeof c.text === 'string' ? c.text : '',
+          colspan: Number.isInteger(c.colspan) && c.colspan > 0 ? c.colspan : 1,
+        };
+        if (typeof c.styleId === 'string') cell.styleId = c.styleId;
+        return cell;
+      })),
+  };
+  if (Array.isArray(v.colWidths)) table.colWidths = v.colWidths;
+  if (Array.isArray(v.rowHeights)) table.rowHeights = v.rowHeights;
+  if (isPlainObject(v.styles)) table.styles = v.styles;
+  return table;
+}
+
 /** Build a plain block object from a Y.Map. */
 function yMapToBlock(yMap) {
   const block = {};
@@ -327,11 +358,10 @@ function yMapToBlock(yMap) {
   const rawTable = yMap.get('table');
   if (rawTable) {
     if (typeof rawTable === 'string') {
-      try { block.table = JSON.parse(rawTable); } catch { /* ignore */ }
-      // Rendering and editing loop over `columns`; a peer can set any value.
-      if (block.table && typeof block.table === 'object') {
-        block.table.columns = clampColumns(block.table.columns);
-      }
+      // Every .SEC upload stores its tables this way (seedRoomFromBlocks),
+      // and a peer can set any JSON here, so keep only the shape
+      // yStructureToTable returns.
+      try { block.table = normalizeLegacyTable(JSON.parse(rawTable)); } catch { /* ignore */ }
     } else if (typeof rawTable.get === 'function') {
       block.table = yStructureToTable(rawTable);
     }
