@@ -12,6 +12,8 @@
  *   node tools/parse-sec.js input.sec output.json
  */
 
+import { clampColumns } from './table-limits.js';
+
 // Inline tags that carry semantic meaning (data-driven)
 const INLINE_MARK_TAGS = new Set(['RID', 'SRF', 'SUB', 'ENG', 'MET', 'TAI', 'TST', 'URL', 'HLS', 'ATT']);
 
@@ -201,7 +203,8 @@ function extractTable(tabElem) {
   const tda = tabElem.querySelector('TDA');
   if (!tda) return null;
 
-  const cols = parseInt(tda.getAttribute('COLUMNCOUNT') || '0');
+  // Bounded: the editor and exporter loop over the column count.
+  const cols = clampColumns(parseInt(tda.getAttribute('COLUMNCOUNT') || '0'));
   const rows = [];
 
   // Extract cell fill styles from STS > STY > INT

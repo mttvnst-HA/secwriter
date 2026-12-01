@@ -78,6 +78,7 @@ import { refToYStructure, yStructureToRef, applyRefEdits } from './yref-crdt.js'
 import { makeUndoHelpers } from './undo-helpers.js';
 import { createSubstrateUndoManager } from './substrate-protocol.js';
 import { isReadableSlot } from './slot-shape.js';
+import { clampColumns } from './table-limits.js';
 
 // Collab server URLs — App.jsx imports DEFAULT_HTTP_URL from here.
 // Port defaults must match server/collab-server.cjs (PORT / HTTP_PORT).
@@ -283,6 +284,18 @@ export function populateBlockTableRef(yMap, block) {
   }
 }
 
+/** Coerce a parsed legacy ref to { org: string, entries: [{ rid, rtl }] }. */
+function normalizeLegacyRef(v) {
+  const str = (s) => (typeof s === 'string' ? s : '');
+  const entries = Array.isArray(v?.entries) ? v.entries : [];
+  return {
+    org: str(v?.org),
+    entries: entries
+      .filter((e) => e !== null && typeof e === 'object')
+      .map((e) => ({ rid: str(e.rid), rtl: str(e.rtl) })),
+  };
+}
+
 /** Build a plain block object from a Y.Map. */
 function yMapToBlock(yMap) {
   const block = {};
@@ -315,6 +328,10 @@ function yMapToBlock(yMap) {
   if (rawTable) {
     if (typeof rawTable === 'string') {
       try { block.table = JSON.parse(rawTable); } catch { /* ignore */ }
+      // Rendering and editing loop over `columns`; a peer can set any value.
+      if (block.table && typeof block.table === 'object') {
+        block.table.columns = clampColumns(block.table.columns);
+      }
     } else if (typeof rawTable.get === 'function') {
       block.table = yStructureToTable(rawTable);
     }
@@ -323,7 +340,9 @@ function yMapToBlock(yMap) {
   const rawRef = yMap.get('ref');
   if (rawRef) {
     if (typeof rawRef === 'string') {
-      try { block.ref = JSON.parse(rawRef); } catch { /* ignore */ }
+      // A peer can set any JSON here; keep only the { org, entries } shape
+      // that serializeRef and RefBlock read, or every save of the room throws.
+      try { block.ref = normalizeLegacyRef(JSON.parse(rawRef)); } catch { /* ignore */ }
     } else if (typeof rawRef.get === 'function') {
       block.ref = yStructureToRef(rawRef);
     }

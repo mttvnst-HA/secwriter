@@ -1,12 +1,15 @@
 // src/lib/__tests__/table-save-hardening.test.js
 //
-// Table metadata reaches the .SEC writer from collaborators (Yjs table maps)
-// and from uploaded files (COLUMNCOUNT, WIDTH, HEIGHT). The server runs the
-// writer on every store, so a malformed value must not throw, loop without
-// bound, or be written into an attribute unescaped.
+// Table and reference values reach the .SEC writer and the editor from
+// collaborators (Yjs maps, including legacy JSON-string slots) and from
+// .SEC files (COLUMNCOUNT, WIDTH, HEIGHT). The server runs the writer on
+// every store, so a malformed value must not throw, loop without bound, or
+// be written into an attribute unescaped.
 import { describe, it, expect } from 'vitest';
 import * as Y from 'yjs';
 import { serializeSEC } from '../sec-serializer.js';
+import { parseSEC } from '../sec-parser.js';
+import { yBlocksToArray } from '../collab.js';
 import { yStructureToTable } from '../ytable-crdt.js';
 
 const META = { sectionNumber: '31 00 00', sectionTitle: 'TEST', date: '01/24' };
@@ -78,4 +81,58 @@ describe('table save hardening', () => {
       styles: { s1: { backgroundColor: '#fff' } },
     });
   });
+
+  it('caps the column count at every source the editor renders from', () => {
+    // Yjs table map.
+    const doc = new Y.Doc();
+    const yTable = doc.getMap('table');
+    yTable.set('columns', 1e9);
+    yTable.set('rows', new Y.Array());
+    expect(yStructureToTable(yTable).columns).toBe(256);
+
+    // Legacy JSON-string table slot.
+    expect(blocksFrom({ table: '{"columns":1e9,"rows":[[{"text":"A","colspan":1}]]}' })[0].table.columns)
+      .toBe(256);
+    expect(blocksFrom({ table: '{"columns":"1e9","rows":[]}' })[0].table.columns).toBe(0);
+    expect(blocksFrom({ table: '5' })[0].table).toBe(5);
+
+    // .SEC file.
+    const parsed = parseSEC(`<SEC><PRT><TAB><WBK><TDA COLUMNCOUNT="1000000000" ROWCOUNT="1">
+      <ROW><CEL><DTA TYPE="STRING">A</DTA></CEL></ROW></TDA></WBK></TAB></PRT></SEC>`);
+    expect(parsed.find((b) => b.type === 'table').table.columns).toBe(256);
+  });
+
+  it('normalizes a legacy JSON-string ref slot so it can be saved', () => {
+    const [bad, mixed] = blocksFrom(
+      { ref: '{"org":7,"entries":5}' },
+      { ref: '{"org":"ASTM","entries":[null,{"rid":"R1","rtl":3},"x",{"rid":"R2","rtl":"T2"}]}' },
+    );
+    expect(bad.ref).toEqual({ org: '', entries: [] });
+    expect(mixed.ref).toEqual({
+      org: 'ASTM',
+      entries: [{ rid: 'R1', rtl: '' }, { rid: 'R2', rtl: 'T2' }],
+    });
+    const xml = serializeSEC([bad, mixed], META);
+    expect(xml).toContain('<RID>R1</RID>');
+    expect(xml).toContain('<RTL>T2</RTL>');
+  });
 });
+
+/** Blocks read back from a Y.Doc whose store holds the given raw slot values. */
+function blocksFrom(...slots) {
+  const doc = new Y.Doc();
+  const yOrder = doc.getArray('order');
+  const yStore = doc.getMap('store');
+  slots.forEach((slot, i) => {
+    const id = `b${i}`;
+    const yMap = new Y.Map();
+    yStore.set(id, yMap);
+    yMap.set('id', id);
+    yMap.set('type', slot.table ? 'table' : 'ref');
+    yMap.set('part', 1);
+    yMap.set('depth', 1);
+    for (const [k, v] of Object.entries(slot)) yMap.set(k, v);
+    yOrder.push([id]);
+  });
+  return yBlocksToArray(yOrder, yStore);
+}

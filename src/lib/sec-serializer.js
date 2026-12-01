@@ -11,6 +11,7 @@
 
 import { computeOliItems } from './numbering.js';
 import { htmlToPlainText } from './html-text.js';
+import { MAX_TABLE_COLUMNS } from './table-limits.js';
 
 /**
  * Escape XML-significant characters in text content. Required so that
@@ -115,9 +116,8 @@ function htmlToSgml(html) {
 }
 
 // Table values come from collaborators (Yjs table maps) and uploaded files.
-// Counts are bounded before they drive a loop, and only numbers are written
-// into attributes. reference/UFGS_M peaks at 18 columns.
-const MAX_TABLE_COLUMNS = 256;
+// Counts are bounded (MAX_TABLE_COLUMNS) before they drive a loop, and only
+// numbers are written into attributes.
 const toCount = (v) => (Number.isInteger(v) && v > 0 ? v : 0);
 
 /**

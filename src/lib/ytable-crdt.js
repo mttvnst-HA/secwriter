@@ -17,6 +17,7 @@
 import * as Y from 'yjs';
 import { applyHtmlToYText, yTextToHtml, seedYTextFromHtml } from './ytext-html.js';
 import { isTextSlot } from './slot-shape.js';
+import { clampColumns } from './table-limits.js';
 
 /** JSON.parse a string field; undefined when it is missing, malformed or fails isValid. */
 function parseJsonField(str, isValid) {
@@ -110,8 +111,7 @@ export function tableToYStructure(yMap, tableData) {
 export function yStructureToTable(yMap) {
   // A peer can store any value in these keys, and a JSON.parse throw here
   // failed every server store of the room. Keep only well-formed values.
-  const rawColumns = yMap.get('columns');
-  const columns = Number.isInteger(rawColumns) && rawColumns > 0 ? rawColumns : 0;
+  const columns = clampColumns(yMap.get('columns'));
 
   const result = { columns, rows: [] };
 
