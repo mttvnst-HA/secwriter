@@ -25,7 +25,7 @@
  * in the legacy substrate that the schema split affects.
  */
 
-import { readTextDelta } from './ytext-delta.js';
+import { readTextDelta, boundedAttr, checkRenderBudget, chargeRenderBudget } from './ytext-delta.js';
 
 /**
  * Escape special HTML characters in text content.
@@ -102,20 +102,23 @@ function buildTags(attrs) {
   const closeParts = [];
 
   // Layer 1 (outermost): comment
-  if (attrs.comment) {
+  const commentId = boundedAttr(attrs.comment);
+  if (commentId) {
     const cls = attrs.commentResolved ? 'mark-comment-resolved' : 'mark-comment';
-    openParts.push(`<span class="${cls}" data-comment-id="${escapeAttr(attrs.comment)}">`);
+    openParts.push(`<span class="${cls}" data-comment-id="${escapeAttr(commentId)}">`);
     closeParts.unshift('</span>');
   }
 
   // Layer 2: revision
   if (attrs.revision) {
     const rev = attrs.revision;
-    const styleAttr = attrs.revisionAuthorColor
-      ? ` style="--author-color:${escapeAttr(attrs.revisionAuthorColor)}"`
+    const authorColor = boundedAttr(attrs.revisionAuthorColor);
+    const authorId = boundedAttr(attrs.revisionAuthor);
+    const styleAttr = authorColor
+      ? ` style="--author-color:${escapeAttr(authorColor)}"`
       : '';
-    const authorIdAttr = attrs.revisionAuthor
-      ? ` data-author-id="${escapeAttr(attrs.revisionAuthor)}"`
+    const authorIdAttr = authorId
+      ? ` data-author-id="${escapeAttr(authorId)}"`
       : '';
 
     if (rev === 'add') {
@@ -133,7 +136,8 @@ function buildTags(attrs) {
   // Layer 3: mark (allowlist prevents class-name injection from malicious peers)
   if (attrs.mark && VALID_MARKS.has(attrs.mark)) {
     const markClass = `mark-${attrs.mark}`;
-    const dataOpt = (attrs.mark === 'tai' && attrs.markOption) ? ` data-opt="${escapeAttr(attrs.markOption)}"` : '';
+    const markOption = attrs.mark === 'tai' ? boundedAttr(attrs.markOption) : null;
+    const dataOpt = markOption ? ` data-opt="${escapeAttr(markOption)}"` : '';
     openParts.push(`<span class="${markClass}"${dataOpt}>`);
     closeParts.unshift('</span>');
   }
@@ -566,7 +570,9 @@ export function yTextToHtml(yText) {
     // in contentEditable. Done after escapeHtml so the inserted markup is
     // not itself re-escaped.
     html += open + escapeHtml(delta.insert).replace(/\n/g, '<br>') + close;
+    checkRenderBudget(html.length);
   }
+  chargeRenderBudget(html.length);
   return html;
 }
 

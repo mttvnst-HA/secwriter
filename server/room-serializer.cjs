@@ -17,16 +17,25 @@ let _encodeWindows1252 = null;
 let _yBlocksToArray = null;
 let _readYMeta = null;
 let _readComments = null;
+let _withRenderBudget = null;
+
+// Rendered-html budget for one store (chars). The largest UFGS block renders
+// to ~22K chars and the largest section to ~0.5M; over a cap the store fails
+// for this room only (TextDeltaBudgetError, caught by _doStore).
+const MAX_RENDER_SLOT_CHARS = 2 * 1024 * 1024;
+const MAX_RENDER_ROOM_CHARS = 32 * 1024 * 1024;
 // _readLint was removed in #140 — lint sidecar v1 logic is now inlined in
 // serializeLintSidecar() to remain synchronous and avoid dual-package hazard.
 
 async function loadModules() {
   if (_serializeSEC) return;
-  const [serMod, encMod, collabMod] = await Promise.all([
+  const [serMod, encMod, collabMod, deltaMod] = await Promise.all([
     import('../src/lib/sec-serializer.js'),
     import('../src/lib/encoding.js'),
     import('../src/lib/collab.js'),
+    import('../src/lib/ytext-delta.js'),
   ]);
+  _withRenderBudget = deltaMod.withRenderBudget;
   _serializeSEC = serMod.serializeSEC;
   _encodeWindows1252 = encMod.encodeWindows1252;
   _yBlocksToArray = collabMod.yBlocksToArray;
@@ -56,7 +65,8 @@ async function serializeRoom(ydoc) {
   const ydocBytes = Y.encodeStateAsUpdate(ydoc);
 
   // 2. .SEC file
-  const blocks = _yBlocksToArray(yOrder, yStore);
+  const blocks = _withRenderBudget(MAX_RENDER_SLOT_CHARS, MAX_RENDER_ROOM_CHARS,
+    () => _yBlocksToArray(yOrder, yStore));
   // Dual-package hazard: CJS require('yjs') and ESM import('yjs') may load
   // separate copies. yMapToBlock now uses duck-type checks (toDelta) instead
   // of instanceof Y.Text, so formatting attributes are preserved even when
