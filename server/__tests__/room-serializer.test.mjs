@@ -526,3 +526,49 @@ describe('serializeLintSidecar — v2 ignored', () => {
     assert.equal(payload.ignoredFindings[1].ignoreKey, 'z-key');
   });
 });
+
+describe('serializeRoom - REF block from a server (CJS yjs) document', () => {
+  it('exports every Y.Map entry, skipping entries of other types', async () => {
+    // CJS yjs, as the server's documents use. yref-crdt.js imports the ESM
+    // build, so an `instanceof` check there fails and dropped every entry.
+    const Y = require_('yjs');
+    const ydoc = new Y.Doc();
+    ydoc.transact(() => {
+      const b = new Y.Map();
+      ydoc.getMap('store').set('r1', b);
+      b.set('id', 'r1');
+      b.set('type', 'ref');
+      b.set('part', 1);
+      b.set('depth', 0);
+      b.set('html', new Y.Text());
+      const ref = new Y.Map();
+      b.set('ref', ref);
+      const org = new Y.Text();
+      ref.set('org', org);
+      org.insert(0, 'ASTM INTERNATIONAL');
+      const entries = new Y.Array();
+      ref.set('entries', entries);
+      const entry = (rid, rtl) => {
+        const m = new Y.Map();
+        const ridText = new Y.Text();
+        const rtlText = new Y.Text();
+        ridText.insert(0, rid);
+        rtlText.insert(0, rtl);
+        m.set('rid', ridText);
+        m.set('rtl', rtlText);
+        return m;
+      };
+      entries.push([entry('ASTM C33', 'Concrete Aggregates'), new Y.Array(), entry('ASTM D2487', 'Classification of Soils')]);
+      ydoc.getArray('order').push(['r1']);
+    });
+
+    const { secBytes } = await serializeRoom(ydoc);
+    const secText = Buffer.from(secBytes).toString('latin1');
+    assert.ok(secText.includes('<ORG>ASTM INTERNATIONAL</ORG>'));
+    assert.ok(secText.includes('<RID>ASTM C33</RID>'));
+    assert.ok(secText.includes('<RTL>Concrete Aggregates</RTL>'));
+    assert.ok(secText.includes('<RID>ASTM D2487</RID>'));
+    assert.ok(secText.includes('<RTL>Classification of Soils</RTL>'));
+    assert.equal(secText.match(/<RID>/g).length, 2);
+  });
+});

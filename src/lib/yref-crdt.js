@@ -110,11 +110,15 @@ export function refToYStructure(yMap, refData) {
 export function yStructureToRef(yMap) {
   const org = readYTextField(yMap.get('org'));
 
+  // Duck-typed like readYTextField: on the server the CJS Y.Array/Y.Map fail
+  // `instanceof` against this module's ESM yjs, which dropped every entry
+  // from the server's .SEC export. Y.Map is the only type with get() and no
+  // toArray(); on the client this matches `instanceof Y.Map` in applyRefEdits.
   const yEntries = yMap.get('entries');
   const entries = [];
-  if (yEntries instanceof Y.Array) {
-    for (const entryMap of yEntries) {
-      if (entryMap instanceof Y.Map) {
+  if (yEntries && typeof yEntries.toArray === 'function') {
+    for (const entryMap of yEntries.toArray()) {
+      if (entryMap && typeof entryMap.get === 'function' && typeof entryMap.toArray !== 'function') {
         entries.push({
           rid: readYTextField(entryMap.get('rid')),
           rtl: readYTextField(entryMap.get('rtl')),
