@@ -20,7 +20,7 @@ vi.mock('@hocuspocus/provider', () => ({
   },
 }));
 
-const { createCollabSession } = await import('../collab.js');
+const { createCollabSession, applyBlocksToYDoc, readUnlessOverBudget } = await import('../collab.js');
 const { MAX_TEXT_RUNS } = await import('../ytext-delta.js');
 
 function overBudgetText() {
@@ -74,5 +74,35 @@ describe('collab session with an over-budget block', () => {
     expect(warn).toHaveBeenCalled();
     warn.mockRestore();
     session.destroy();
+  });
+
+  it('publishes past an over-budget table cell or ref field, leaving them as stored', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const ydoc = new Y.Doc();
+    const yOrder = ydoc.getArray('order');
+    const yStore = ydoc.getMap('store');
+    const table = { columns: 1, rows: [[{ text: 'a', colspan: 1 }]] };
+    const ref = { org: 'ORG', entries: [{ rid: 'R1', rtl: 'T1' }] };
+    applyBlocksToYDoc(ydoc, yOrder, yStore, [
+      { id: 't1', type: 'table', html: '', table },
+      { id: 'r1', type: 'ref', html: '', ref },
+      { id: 'b2', type: 'txt', html: 'x' },
+    ]);
+    const cell = yStore.get('t1').get('table').get('rows').get(0).get(0);
+    cell.set('text', overBudgetText());
+    yStore.get('r1').get('ref').set('org', overBudgetText());
+
+    expect(() => applyBlocksToYDoc(ydoc, yOrder, yStore, [
+      { id: 't1', type: 'table', html: '', table: { columns: 1, rows: [[{ text: 'b', colspan: 1 }]] } },
+      { id: 'r1', type: 'ref', html: '', ref: { ...ref, org: 'NEW' } },
+      { id: 'b2', type: 'note', html: 'x' },
+    ])).not.toThrow();
+    expect(yStore.get('b2').get('type')).toBe('note');
+    expect(cell.get('text').length).toBe(MAX_TEXT_RUNS + 1);
+    expect(yStore.get('r1').get('ref').get('org').length).toBe(MAX_TEXT_RUNS + 1);
+
+    // Only the budget error is absorbed.
+    expect(() => readUnlessOverBudget(() => { throw new Error('other'); })).toThrow('other');
+    warn.mockRestore();
   });
 });
