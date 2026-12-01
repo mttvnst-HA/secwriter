@@ -698,8 +698,13 @@ export function publishLintMutedNlpToDoc(ydoc, yLintMutedNlp, entries) {
  */
 export function yBlocksToArray(yOrder, yStore) {
   const out = [];
-  for (let i = 0; i < yOrder.length; i++) {
-    const id = yOrder.get(i);
+  // One linear pass: an indexed yOrder.get(i) loop is O(L^2) when a client
+  // puts a long string-content item into `order`. Ids must be strings, and
+  // each id is read once so a repeated id cannot multiply the work.
+  const seen = new Set();
+  for (const id of yOrder.toArray()) {
+    if (typeof id !== 'string' || seen.has(id)) continue;
+    seen.add(id);
     const ymap = yStore.get(id);
     if (ymap) out.push(yMapToBlock(ymap));
   }
