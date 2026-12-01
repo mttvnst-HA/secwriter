@@ -47,6 +47,7 @@
  */
 
 import { Schema } from 'prosemirror-model';
+import { safeCssColor } from './css-color.js';
 
 // Source of truth for inlineMark kinds. hl1-hl4 added per Q26 (6,047 occurrences
 // in reference/UFGS_M/). `hls` is a sibling kind of rid/srf/etc., not a separate
@@ -121,7 +122,10 @@ function makeRevisionMarkSpec(kindTag, kindClass) {
     toDOM: (m) => {
       const attrs = { class: kindClass };
       if (m.attrs.authorId) attrs['data-author-id'] = m.attrs.authorId;
-      if (m.attrs.authorColor) attrs.style = `--author-color:${m.attrs.authorColor}`;
+      // authorColor comes from collaborators; only a plain color may reach
+      // the style attribute (a `;` would add declarations).
+      const color = safeCssColor(m.attrs.authorColor);
+      if (color) attrs.style = `--author-color:${color}`;
       return [kindTag, attrs, 0];
     },
   };

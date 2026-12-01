@@ -106,7 +106,8 @@ describe('pmFragmentToHtml — PM Node input', () => {
     // revisionAuthorColor injection
     const xss = pmDoc(t('text', m.revision('add', null, 'hsl(0,0%,0%)" onmouseover="alert(1)')));
     const out = pmFragmentToHtml(xss);
-    expect(out).toContain('--author-color:hsl(0,0%,0%)&quot; onmouseover=&quot;alert(1)');
+    // Not a plain color (safeCssColor), so no style attribute at all.
+    expect(out).toBe('<ins class="mark-add">text</ins>');
     expect(out).not.toMatch(/style="[^"]*"[^"]*onmouseover/);
 
     // comment id injection
