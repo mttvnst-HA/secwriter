@@ -59,3 +59,20 @@ describe('TableBlock data-* cell attributes', () => {
     expect(y.getAttribute('data-vcol')).toBe('2');  // visual column start (after the colspan-2 'x')
   });
 });
+
+describe('TableBlock cell html', () => {
+  it('drops markup outside the known formatting set', () => {
+    const evil = {
+      id: 't2', type: 'table',
+      table: {
+        columns: 1,
+        rows: [[{ text: '<img src=x onerror="window.__pwned=1"><b>Bold</b> A&amp;B', colspan: 1 }]],
+      },
+    };
+    const { container } = render(<TableBlock block={evil} onUpdate={() => {}} readOnly={false} />);
+    const cell = container.querySelector('td[data-row="0"][data-col="0"]');
+    expect(cell.querySelector('img')).toBeNull();
+    expect(cell.querySelector('b').textContent).toBe('Bold');
+    expect(cell.textContent).toContain('A&B');
+  });
+});
