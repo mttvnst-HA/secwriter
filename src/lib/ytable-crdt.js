@@ -199,12 +199,23 @@ export function applyTableCellEdits(yMap, changes) {
   if (!changes || changes.length === 0) return;
 
   const yRows = yMap.get('rows');
-  if (!yRows) return;
+  if (!yRows || typeof yRows.toArray !== 'function') return;
 
+  // One snapshot per sequence instead of an indexed get per change, which
+  // is O(L) on a long string-content item a peer put into rows or a row.
+  // Rows and cells are filtered exactly as in yStructureToTable, so
+  // (row, cell) from diffTableForPublish names the same cell here.
+  const rows = yRows.toArray().filter((r) => r && typeof r.toArray === 'function');
+  const cellsByRow = new Map();
   for (const { row, cell, html } of changes) {
-    const yRow = yRows.get(row);
+    const yRow = rows[row];
     if (!yRow) continue;
-    const yCell = yRow.get(cell);
+    let cells = cellsByRow.get(yRow);
+    if (!cells) {
+      cells = yRow.toArray().filter((c) => c && typeof c.get === 'function');
+      cellsByRow.set(yRow, cells);
+    }
+    const yCell = cells[cell];
     if (!yCell) continue;
     const yText = yCell.get('text');
     if (!yText) continue;

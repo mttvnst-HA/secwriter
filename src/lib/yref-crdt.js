@@ -164,9 +164,19 @@ export function applyRefEdits(yMap, prevRef, nextRef) {
     // (e.g. drag entry 2 above entry 1) is treated as text edits on both
     // entries, not a structural reorder.  True reorder support would require
     // a stable entry ID or content-similarity heuristic — deferred for now.
+    //
+    // One snapshot instead of an indexed yEntries.get(i) per entry, which is
+    // O(L) on a long string-content item a peer put into `entries`. Only
+    // Y.Map entries count, as in yStructureToRef: mapPos[i] is the raw index
+    // of the entry prevRef.entries[i] was read from.
+    const raw = yEntries.toArray();
+    const mapPos = [];
+    for (let p = 0; p < raw.length; p++) {
+      if (raw[p] instanceof Y.Map) mapPos.push(p);
+    }
     const sharedLen = Math.min(prevLen, nextLen);
     for (let i = 0; i < sharedLen; i++) {
-      const entryMap = yEntries.get(i);
+      const entryMap = raw[mapPos[i]];
       if (!(entryMap instanceof Y.Map)) continue;
 
       const prevEntry = prevEntries[i];
@@ -192,8 +202,9 @@ export function applyRefEdits(yMap, prevRef, nextRef) {
       yEntries.push(newMaps);
     } else if (nextLen < prevLen) {
       // Remove trailing entries (delete from the end to preserve indices)
-      const deleteCount = prevLen - nextLen;
-      yEntries.delete(nextLen, deleteCount);
+      for (let i = prevLen - 1; i >= nextLen; i--) {
+        if (mapPos[i] !== undefined) yEntries.delete(mapPos[i], 1);
+      }
     }
   }, 'local-ref-edits');
 }
