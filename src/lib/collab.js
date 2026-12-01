@@ -79,6 +79,7 @@ import { makeUndoHelpers } from './undo-helpers.js';
 import { createSubstrateUndoManager } from './substrate-protocol.js';
 import { isReadableSlot } from './slot-shape.js';
 import { clampColumns } from './table-limits.js';
+import { TextDeltaBudgetError } from './ytext-delta.js';
 
 // Collab server URLs — App.jsx imports DEFAULT_HTTP_URL from here.
 // Port defaults must match server/collab-server.cjs (PORT / HTTP_PORT).
@@ -1024,6 +1025,26 @@ export function createCollabSession({
   let currentToken = token;  // mutable — last known token (fallback for the token callback)
 
   let seeded = false;
+  // Set by the first sync; the next block read that succeeds is delivered
+  // with initial:true (pre-sync remote reads stay initial:false).
+  let blocksInitialPending = false;
+
+  // A peer can write a block over the text budget (ytext-delta.js). That
+  // read throws for the whole array, so skip this blocks update rather than
+  // let the throw stop meta, comments, lint and status updates too.
+  const emitBlocks = () => {
+    let blocks;
+    try {
+      blocks = yBlocksToArray(yOrder, yStore);
+    } catch (err) {
+      if (!(err instanceof TextDeltaBudgetError)) throw err;
+      console.warn('[collab] skipped a blocks update: a block exceeds the text size budget');
+      return;
+    }
+    const initial = blocksInitialPending;
+    blocksInitialPending = false;
+    onRemoteBlocks?.(blocks, { initial });
+  };
 
   const handleSync = (isSynced) => {
     if (isSynced && !seeded) {
@@ -1082,7 +1103,8 @@ export function createCollabSession({
       // first comment create.
       // yLint (#150) is also empty until the first lint publish.
       // Emit the current (possibly remote) state once to initialize React.
-      onRemoteBlocks?.(yBlocksToArray(yOrder, yStore), { initial: true });
+      blocksInitialPending = true;
+      emitBlocks();
       onRemoteMeta?.(readYMeta(yMeta), { initial: true });
       onRemoteTc?.(readTc(yTc), { initial: true });
       onRemoteComments?.(readComments(yComments), { initial: true });
@@ -1095,7 +1117,9 @@ export function createCollabSession({
     // fires with state===true (the first server handshake completed), so this
     // tail always resolves to 'connected'. The connecting / syncing /
     // disconnected transitions come from handleStatus (onStatus) below.
-    onStatusChange?.(isSynced ? 'connected' : 'syncing', { reconnectIn: 0 });
+    // Stays 'syncing' while the initial blocks delivery is deferred
+    // (emitBlocks); handleAfterTx reports 'connected' once it lands.
+    onStatusChange?.(isSynced && !blocksInitialPending ? 'connected' : 'syncing', { reconnectIn: 0 });
   };
 
   // Map HocuspocusProvider status events to SecWriter's four-state model.
@@ -1226,7 +1250,9 @@ export function createCollabSession({
     const lintMutedNlpChanged = cpt.has(yLintMutedNlp) || ch.has(yLintMutedNlp);
 
     if (blocksChanged) {
-      onRemoteBlocks?.(yBlocksToArray(yOrder, yStore), { initial: false });
+      const wasPending = blocksInitialPending;
+      emitBlocks();
+      if (wasPending && !blocksInitialPending) onStatusChange?.('connected', { reconnectIn: 0 });
     }
     if (metaChanged) {
       onRemoteMeta?.(readYMeta(yMeta), { initial: false });

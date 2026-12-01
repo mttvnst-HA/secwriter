@@ -414,6 +414,12 @@ describe('useCollabSession — schema-version gate (1b.1)', () => {
     const { result } = renderHook((p) => useCollabSession(p), { initialProps: defaultParams() });
     fireInitialSync({ schemaVersion: 3 });
     expect(result.current.yStore).toBeNull();
+    // A deferred initial blocks delivery (collab.js emitBlocks) arriving
+    // after the meta gate tripped must not re-expose the yStore.
+    act(() => {
+      lastSession().params.onRemoteBlocks([{ id: 'n1', type: 'txt', html: 'x' }], { initial: true });
+    });
+    expect(result.current.yStore).toBeNull();
   });
 
   it('dispatchComment is a no-op when the gate has tripped', () => {

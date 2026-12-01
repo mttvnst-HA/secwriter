@@ -290,8 +290,10 @@ export function useCollabSession({
           // programmatic html mutation landing in the sync window
           // CRDT-merges on top of the remote state — the eee8977
           // corruption pattern, via the direct setBlockHtml path
-          // instead of publishBlocks.
-          setYStoreState(session.yStore);
+          // instead of publishBlocks. A deferred delivery (collab.js
+          // emitBlocks) can arrive after meta pulled the yStore for an
+          // incompatible schema; keep it pulled.
+          if (!coordRef.current.schemaIncompatible) setYStoreState(session.yStore);
         }
         onBlocksReceivedRef.current?.(nextBlocks, meta);
       },
