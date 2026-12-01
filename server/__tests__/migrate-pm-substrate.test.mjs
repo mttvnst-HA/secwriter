@@ -431,8 +431,8 @@ describe('migrateRoom — adversarial fixtures (Q31/E6)', () => {
   });
 
   it('migrationPartial path: per-block throw skips the block, sets sentinel', () => {
-    // Real fixture: monkey-patch one Y.Text to throw on toDelta inside the
-    // migration. Since the broker per-block try/catches, the run completes
+    // Real fixture: make one Y.Text's item list throw when the migration
+    // reads it. Since the broker per-block try/catches, the run completes
     // with migrationPartial=true and the throwing block keeps its Y.Text.
     const ydoc = buildV1Doc(3);
     const yStore = ydoc.getMap('store');
@@ -443,16 +443,16 @@ describe('migrateRoom — adversarial fixtures (Q31/E6)', () => {
       const t = yStore.get('n1').get('html');
       for (let i = 0; i < 30; i++) t.insert(t.length, i % 2 ? 'a' : 'b', { mark: `fake${i}` });
     });
-    const origToDelta = badYText.toDelta.bind(badYText);
-    badYText.toDelta = () => { throw new Error('boom'); };
+    const origStart = badYText._start;
+    Object.defineProperty(badYText, '_start', { configurable: true, get() { throw new Error('boom'); } });
 
     const log = makeRecorderLog();
     const result = migrateRoom(ydoc, { log });
     const failed = log.events.filter(([, e]) => e === 'migrate.block-failed');
     assert.deepStrictEqual(failed.map(([, , ctx]) => ctx.blockId), ['n2']);
 
-    // Restore so destroy doesn't hit the patched method.
-    badYText.toDelta = origToDelta;
+    // Restore so destroy doesn't hit the patched property.
+    Object.defineProperty(badYText, '_start', { configurable: true, enumerable: true, writable: true, value: origStart });
 
     assert.strictEqual(result.migrationPartial, true);
     assert.strictEqual(result.schemaVersion, null);

@@ -91,6 +91,28 @@ describe('migrateRoom structural limits', () => {
     assert.ok(result.migratedCount > 0 && result.migratedCount < 30);
   });
 
+  it('reads legacy Y.Text deltas bounded: unknown keys ignored, run cap fails the block', () => {
+    // Pre-fix, toDelta() copied every active attribute into every run
+    // (runs x keys, quadratic here); it must no longer be called.
+    const ydoc = docWithBlocks(['x'.repeat(2000), '']);
+    const yStore = ydoc.getMap('store');
+    ydoc.transact(() => {
+      const t = yStore.get('n0').get('html');
+      for (let i = 0; i < 2000; i++) t.format(i, 2000 - i, { [`k${i}`]: true });
+      t.format(0, 3, { bold: true });
+      t.toDelta = () => { throw new Error('unbounded toDelta() called'); };
+      yStore.get('n1').get('html').applyDelta(Array.from({ length: 50002 }, (_, i) => (
+        i % 2 ? { insert: 'y', attributes: { italic: true } } : { insert: 'y' })));
+    });
+    const t0 = Date.now();
+    const result = migrateRoom(ydoc);
+    assert.ok(Date.now() - t0 < 3000, `migration took ${Date.now() - t0} ms`);
+    assert.strictEqual(result.migratedCount, 1);
+    assert.strictEqual(result.migrationPartial, true);
+    assert.ok(yStore.get('n0').get('html') instanceof Y.XmlFragment);
+    assert.ok(yStore.get('n1').get('html') instanceof Y.Text, 'over-cap slot keeps its Y.Text');
+  });
+
   it('drops oversized or non-string mark values instead of copying them per run', () => {
     // One huge value under one format, split into thousands of runs, used to
     // be copied into every run (encoded size = runs x value length).

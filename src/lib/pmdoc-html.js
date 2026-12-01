@@ -27,8 +27,9 @@
  *
  * Adversarial-input fallback (Q31/E6):
  *   Unknown inlineMark kinds, malformed YXmlText delta attributes, and
- *   non-string inserts are dropped silently. Never throws on input from
- *   peers — schema-invalid steps lose the offending mark, never the text.
+ *   non-string inserts are dropped silently. Schema-invalid steps lose the
+ *   offending mark, never the text. The one throw on peer input is
+ *   TextDeltaBudgetError for text over the run/attribute caps (ytext-delta.js).
  */
 
 import { DOMParser as PMDOMParser } from 'prosemirror-model';
@@ -36,6 +37,7 @@ import { schema, INLINE_MARK_KINDS, VALID_MARKS } from './pm-schema.js';
 // slot-shape imports NOTHING (no yjs), so this stays safe to dynamic-import
 // into the CJS server bundle — see that module's header + the note below.
 import { isXmlFragmentSlot, isTextSlot, isYXmlElementNode } from './slot-shape.js';
+import { readTextDelta, TextDeltaBudgetError } from './ytext-delta.js';
 
 // ── HTML emission helpers (byte-identical to ytext-html.js for single-kind) ──
 //
@@ -258,6 +260,17 @@ function pmNodeToDeltas(pmNode) {
 // CJS server bundle (issue #47 Q22 — the "Yjs was already imported" warning
 // shouldn't grow).
 
+// Base keys yDeltaAttrsToAttrs reads; only these are read out of peer-written
+// Y.XmlText (bounded; see ytext-delta.js).
+const Y_MARK_KEYS = new Set([
+  'bold', 'italic', 'underline', 'comment',
+  'revisionAdd', 'revisionDel', 'revisionChg', 'inlineMark',
+]);
+function isYMarkKey(key) {
+  const dashIdx = key.indexOf('--');
+  return Y_MARK_KEYS.has(dashIdx > 0 ? key.slice(0, dashIdx) : key);
+}
+
 function yDeltaAttrsToAttrs(rawAttrs) {
   if (!rawAttrs || typeof rawAttrs !== 'object') return {};
   const attrs = {};
@@ -334,8 +347,10 @@ function yXmlToDeltas(yXml) {
     if (isTextSlot(child)) {
       let childDeltas;
       try {
-        childDeltas = child.toDelta();
-      } catch {
+        childDeltas = readTextDelta(child, isYMarkKey);
+      } catch (err) {
+        // Over the size budget: fail the render rather than drop the text.
+        if (err instanceof TextDeltaBudgetError) throw err;
         // Q31/E6: malformed YXmlText state — skip rather than throw.
         return;
       }

@@ -315,15 +315,65 @@ function exceedsMigrationLimits(deltas) {
   return false;
 }
 
+// Legacy Y.Text attribute keys mapYTextAttrsToYpmMarks reads.
+const LEGACY_ATTR_KEYS = new Set([
+  'bold', 'italic', 'underline', 'mark', 'markOption',
+  'revision', 'revisionAuthor', 'revisionAuthorColor', 'comment', 'commentResolved',
+]);
+// Mirror of src/lib/ytext-delta.js (CJS cannot load that ESM module
+// synchronously): toDelta() copies every peer-chosen attribute into every
+// run (runs x keys memory), so walk the items, keep only known keys, and cap
+// runs and active keys. Over a cap the block fails like any other read error.
+const MAX_TEXT_RUNS = 50000;
+const MAX_TEXT_ATTRS = 32;
+function boundedToDelta(yText) {
+  if (!yText.doc || yText._start === undefined) return yText.toDelta();
+  const ops = [];
+  const attrs = new Map();
+  let str = '';
+  const push = (op) => {
+    if (ops.length >= MAX_TEXT_RUNS) throw new Error('text exceeds formatting run limit');
+    if (attrs.size > 0) op.attributes = Object.fromEntries(attrs);
+    ops.push(op);
+  };
+  const packStr = () => {
+    if (str.length > 0) {
+      push({ insert: str });
+      str = '';
+    }
+  };
+  for (let n = yText._start; n !== null; n = n.right) {
+    if (n.deleted) continue;
+    const c = n.content;
+    const ref = c.getRef(); // Yjs content refs: 4 string, 5 embed, 6 format, 7 type
+    if (ref === 4) {
+      str += c.str;
+    } else if (ref === 5 || ref === 7) {
+      packStr();
+      push({ insert: c.getContent()[0] });
+    } else if (ref === 6 && LEGACY_ATTR_KEYS.has(c.key)) {
+      packStr();
+      if (c.value === null) {
+        attrs.delete(c.key);
+      } else {
+        attrs.set(c.key, c.value);
+        if (attrs.size > MAX_TEXT_ATTRS) throw new Error('text exceeds formatting attribute limit');
+      }
+    }
+  }
+  packStr();
+  return ops;
+}
+
 /**
- * Read `yText.toDelta()` and surface a uniform error on corrupt state.
- * Pulled out so `migrateRoom` can catch the read failure BEFORE mutating
- * the slot.
+ * Read the Y.Text delta (bounded) and surface a uniform error on corrupt
+ * state. Pulled out so `migrateRoom` can catch the read failure BEFORE
+ * mutating the slot.
  */
 function readYTextDelta(yText) {
   let delta;
   try {
-    delta = yText.toDelta();
+    delta = boundedToDelta(yText);
   } catch (err) {
     throw new Error(`toDelta() failed on legacy Y.Text: ${err.message}`);
   }
