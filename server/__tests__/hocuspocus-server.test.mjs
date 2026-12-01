@@ -73,6 +73,31 @@ describe('Hocuspocus relay — WS-level security', () => {
     srv.cleanup?.(); srv.httpServer.close();
   });
 
+  it('closes a connection whose message exceeds MAX_WS_MESSAGE_BYTES (1009), before auth', async () => {
+    const { MAX_WS_MESSAGE_BYTES, MAX_DOC_BYTES } = require_('../collab-server.cjs');
+    assert.ok(MAX_WS_MESSAGE_BYTES > MAX_DOC_BYTES, 'a full persistable doc state still fits');
+    assert.ok(MAX_WS_MESSAGE_BYTES < 100 * 1024 * 1024, 'below the ws library default');
+    let fetchCalls = 0;
+    const storage = { readRoom: async () => { fetchCalls++; return null; }, writeRoom: async () => {}, readAcl: async () => null };
+    const { srv, url } = await boot({ storage, useHocuspocus: true });
+    try {
+      const ws = new WS(url);
+      await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+      const closed = new Promise((resolve) => ws.once('close', (code) => resolve(code)));
+      ws.on('error', () => {});
+      ws.send(Buffer.alloc(MAX_WS_MESSAGE_BYTES + 1));
+      assert.strictEqual(await closed, 1009);
+      assert.strictEqual(fetchCalls, 0);
+      // The relay keeps serving.
+      const status = await new Promise((resolve, reject) => {
+        http.get(`http://127.0.0.1:${srv.httpServer.address().port}/health`, (res) => { res.resume(); resolve(res.statusCode); }).on('error', reject);
+      });
+      assert.strictEqual(status, 200);
+    } finally {
+      srv.cleanup?.(); srv.httpServer.close();
+    }
+  });
+
   // ── Test 2 — revocation parity: re-auth on every FRESH connect ────────────
   it('re-authenticates on every fresh connect — revoked owner rejected on reconnect', async () => {
     // Mutable ACL store so a mid-test mutation is visible to the NEXT connect.

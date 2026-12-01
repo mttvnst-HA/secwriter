@@ -113,6 +113,78 @@ describe('migrateRoom structural limits', () => {
     assert.ok(yStore.get('n1').get('html') instanceof Y.Text, 'over-cap slot keeps its Y.Text');
   });
 
+  it('drops oversized or non-string mark values instead of copying them per run', () => {
+    // One huge value under one format, split into thousands of runs, used to
+    // be copied into every run (encoded size = runs x value length).
+    const cases = [
+      { revision: 'add', revisionAuthor: 'x'.repeat(100000), revisionAuthorColor: ['c'] },
+      { mark: 'tai', markOption: 'o'.repeat(100000) },
+      { comment: Array(20000).fill('yy') },
+    ];
+    for (const attrs of cases) {
+      const ydoc = new Y.Doc();
+      ydoc.transact(() => {
+        const yMap = new Y.Map();
+        ydoc.getMap('store').set('n0', yMap);
+        const yText = new Y.Text();
+        yMap.set('html', yText);
+        yText.insert(0, 'a\n'.repeat(2000), attrs);
+      });
+      const before = Y.encodeStateAsUpdate(ydoc).length;
+      const result = migrateRoom(ydoc);
+      const after = Y.encodeStateAsUpdate(ydoc).length;
+      assert.strictEqual(result.migrationPartial, false);
+      assert.ok(after < 2 * before + 200000, `encoded ${before} -> ${after}`);
+      const run = ydoc.getMap('store').get('n0').get('html').toArray()[0].toArray()[0];
+      const a = run.toDelta()[0].attributes || {};
+      if (attrs.revision) assert.deepStrictEqual(a.revisionAdd, { authorId: null, authorColor: null });
+      if (attrs.mark) assert.deepStrictEqual(a.inlineMark, { kind: 'tai', option: null });
+      if (attrs.comment) assert.strictEqual(a.comment, undefined);
+    }
+  });
+
+  it('caps repeated mark bytes per block and per room, keeping Y.Text over budget', () => {
+    const attrs = { revision: 'add', revisionAuthor: 'a'.repeat(256), revisionAuthorColor: 'c'.repeat(256) };
+    const docWithMarkedBlocks = (count, lines) => {
+      const ydoc = new Y.Doc();
+      ydoc.transact(() => {
+        for (let i = 0; i < count; i++) {
+          const yMap = new Y.Map();
+          ydoc.getMap('store').set(`n${i}`, yMap);
+          const yText = new Y.Text();
+          yMap.set('html', yText);
+          yText.insert(0, 'a\n'.repeat(lines), attrs);
+        }
+      });
+      return ydoc;
+    };
+    // One block: 4000 runs x ~560 bytes of marks is over the block budget.
+    const one = docWithMarkedBlocks(1, 4000);
+    const r1 = migrateRoom(one);
+    assert.strictEqual(r1.migrationPartial, true);
+    assert.ok(one.getMap('store').get('n0').get('html') instanceof Y.Text);
+    // Ten blocks of 1000 runs: each under the block budget, room total over.
+    const room = docWithMarkedBlocks(10, 1000);
+    const before = Y.encodeStateAsUpdate(room).length;
+    const r2 = migrateRoom(room);
+    const after = Y.encodeStateAsUpdate(room).length;
+    assert.strictEqual(r2.migrationPartial, true);
+    assert.ok(r2.migratedCount > 0 && r2.migratedCount < 10);
+    assert.ok(after < before + 2 * 1024 * 1024, `encoded ${before} -> ${after}`);
+    // Legitimate short marks over a few hundred lines still migrate cleanly.
+    const legit = docWithBlocks([]);
+    legit.transact(() => {
+      const yMap = new Y.Map();
+      legit.getMap('store').set('n0', yMap);
+      const yText = new Y.Text();
+      yMap.set('html', yText);
+      yText.insert(0, 'line of text\n'.repeat(450), {
+        revision: 'add', revisionAuthor: '0b1c2d3e-aaaa-bbbb-cccc-1234567890ab', revisionAuthorColor: 'hsl(200, 70%, 45%)',
+      });
+    });
+    assert.strictEqual(migrateRoom(legit).migrationPartial, false);
+  });
+
   it('exceedsMigrationLimits flags per-block and per-room overflow only', () => {
     assert.strictEqual(exceedsMigrationLimits([[{ insert: 'a\nb' }], [], [{ insert: 42 }]]), false);
     assert.strictEqual(exceedsMigrationLimits([[{ insert: '\n'.repeat(50000) }]]), true);

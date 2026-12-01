@@ -78,6 +78,16 @@ function clipForLog(value) {
   return s.length > MAX_LOG_VALUE_CHARS ? `${s.slice(0, MAX_LOG_VALUE_CHARS)}...` : s;
 }
 
+// Mark attribute values are document content copied into EVERY output run
+// (one Y.XmlText per line), while the legacy Y.Text stored them once. Only
+// short strings are copied; anything else is dropped. Real values are under
+// 64 chars (author ids, hsl() colors, `comment-<ms>` ids, tai options).
+const MAX_MARK_ATTR_CHARS = 256;
+
+function boundedAttr(value) {
+  return typeof value === 'string' && value.length <= MAX_MARK_ATTR_CHARS ? value : null;
+}
+
 /**
  * Detect whether a Y.Doc still needs the v2 substrate migration.
  *
@@ -134,7 +144,7 @@ function mapYTextAttrsToYpmMarks(rawAttrs, log, blockId) {
   if (rawAttrs.mark) {
     if (INLINE_MARK_KINDS.has(rawAttrs.mark)) {
       const m = { kind: rawAttrs.mark, option: null };
-      if (rawAttrs.mark === 'tai' && rawAttrs.markOption) m.option = rawAttrs.markOption;
+      if (rawAttrs.mark === 'tai') m.option = boundedAttr(rawAttrs.markOption) || null;
       out.inlineMark = m;
     } else {
       log.warn('migrate.unknown-mark', { roomBlock: blockId ? clipForLog(blockId) : null, kind: clipForLog(rawAttrs.mark) });
@@ -149,8 +159,8 @@ function mapYTextAttrsToYpmMarks(rawAttrs, log, blockId) {
       // key; emitting it here makes every v2 reader silently drop the mark.
       const key = REVISION_KEY_BY_KIND[rawAttrs.revision];
       out[key] = {
-        authorId: rawAttrs.revisionAuthor || null,
-        authorColor: rawAttrs.revisionAuthorColor || null,
+        authorId: boundedAttr(rawAttrs.revisionAuthor) || null,
+        authorColor: boundedAttr(rawAttrs.revisionAuthorColor) || null,
       };
     } else {
       log.warn('migrate.unknown-revision', { roomBlock: blockId ? clipForLog(blockId) : null, kind: clipForLog(rawAttrs.revision) });
@@ -158,10 +168,12 @@ function mapYTextAttrsToYpmMarks(rawAttrs, log, blockId) {
   }
 
   if (rawAttrs.comment) {
-    out.comment = {
-      id: String(rawAttrs.comment),
-      resolved: !!rawAttrs.commentResolved,
-    };
+    const id = boundedAttr(rawAttrs.comment);
+    if (id) {
+      out.comment = { id, resolved: !!rawAttrs.commentResolved };
+    } else {
+      log.warn('migrate.invalid-comment', { roomBlock: blockId ? clipForLog(blockId) : null });
+    }
   }
 
   return out;
@@ -252,6 +264,44 @@ function deltaChildBound(delta) {
 // uploads over the cap are rejected before seeding (http-handler.cjs).
 const MAX_BLOCK_CHILDREN = 10000;
 const MAX_ROOM_CHILDREN = 50000;
+
+// Byte cost of migrating one delta: `inBytes` approximates the legacy form
+// (each item's text and marks once), `outBytes` the migrated form (marks
+// repeated on every text run). Mark values are bounded by boundedAttr, so
+// sizing them here is cheap.
+function deltaByteCost(delta) {
+  let inBytes = 0;
+  let outBytes = 0;
+  if (!Array.isArray(delta)) return { inBytes, outBytes };
+  for (const item of delta) {
+    if (!item || typeof item.insert !== 'string' || item.insert.length === 0) continue;
+    const text = item.insert;
+    const attrs = mapYTextAttrsToYpmMarks(item.attributes, NOOP_LOG);
+    const attrBytes = Object.keys(attrs).length > 0 ? JSON.stringify(attrs).length : 0;
+    let runs = 0;
+    let start = 0;
+    let i;
+    while ((i = text.indexOf('\n', start)) !== -1) {
+      if (i > start) runs++;
+      start = i + 1;
+    }
+    if (start < text.length) runs++;
+    inBytes += text.length + attrBytes;
+    outBytes += text.length + runs * attrBytes;
+  }
+  return { inBytes, outBytes };
+}
+
+// Byte budget on migration output, applied per block and cumulatively per
+// room: migrated bytes may not exceed GROWTH_FACTOR x legacy bytes plus a
+// fixed allowance for legitimately repeated marks (well above the UFGS_M
+// corpus). Over budget, the block keeps its Y.Text (migrationPartial).
+const MIGRATION_BYTES_FLOOR = 1024 * 1024;
+const MIGRATION_GROWTH_FACTOR = 2;
+
+function exceedsByteBudget(outBytes, inBytes) {
+  return outBytes > MIGRATION_BYTES_FLOOR + MIGRATION_GROWTH_FACTOR * inBytes;
+}
 
 // True when the deltas (one per block) would exceed either cap.
 function exceedsMigrationLimits(deltas) {
@@ -397,6 +447,8 @@ function migrateRoom(ydoc, options = {}) {
   let skippedCount = 0;
   let partial = false;
   let roomChildren = 0;
+  let roomInBytes = 0;
+  let roomOutBytes = 0;
 
   ydoc.transact(() => {
     const blockIds = Array.from(yStore.keys());
@@ -425,7 +477,14 @@ function migrateRoom(ydoc, options = {}) {
         if (childBound > MAX_BLOCK_CHILDREN || roomChildren + childBound > MAX_ROOM_CHILDREN) {
           throw new Error('block exceeds migration size limit');
         }
+        const cost = deltaByteCost(delta);
+        if (exceedsByteBudget(cost.outBytes, cost.inBytes)
+          || exceedsByteBudget(roomOutBytes + cost.outBytes, roomInBytes + cost.inBytes)) {
+          throw new Error('block exceeds migration byte limit');
+        }
         roomChildren += childBound;
+        roomInBytes += cost.inBytes;
+        roomOutBytes += cost.outBytes;
 
         // Attach a fresh Y.XmlFragment to the yMap and populate in place
         // so child inserts integrate through the live Y.Doc rather than
