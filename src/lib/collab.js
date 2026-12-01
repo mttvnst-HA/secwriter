@@ -872,28 +872,47 @@ export function applyBlocksToYDoc(ydoc, yOrder, yStore, blocks) {
     }
 
     // ─── Pass 3: reconcile yOrder to match nextIds ─────────────────────
-    // First drop any IDs from yOrder that aren't in the target.
-    for (let i = yOrder.length - 1; i >= 0; i--) {
-      if (!nextIdSet.has(yOrder.get(i))) yOrder.delete(i, 1);
+    // Work on one snapshot of yOrder: an indexed yOrder.get(i) is O(L) on a
+    // long string-content item a peer put into `order`, so per-step reads
+    // were O(L^2). `cur` mirrors every delete/insert applied to yOrder.
+    let cur = yOrder.toArray();
+    // First drop IDs that aren't in the target, and repeats of an ID beyond
+    // how often the target has it (yBlocksToArray reads each ID once too),
+    // as contiguous runs from the end so earlier indices stay valid and a
+    // long run is one delete.
+    const wanted = new Map();
+    for (const id of nextIds) wanted.set(id, (wanted.get(id) || 0) + 1);
+    const keep = cur.map((id) => {
+      const left = wanted.get(id);
+      if (!left) return false;
+      wanted.set(id, left - 1);
+      return true;
+    });
+    for (let end = cur.length; end > 0;) {
+      if (keep[end - 1]) { end--; continue; }
+      let start = end - 1;
+      while (start > 0 && !keep[start - 1]) start--;
+      yOrder.delete(start, end - start);
+      end = start;
     }
+    cur = cur.filter((_, i) => keep[i]);
     // Then walk nextIds with a cursor into yOrder, deleting+inserting as
     // needed to realign. This only touches string IDs — no shared types
     // are created or destroyed, so Y.Text identity is fully preserved.
     let cursor = 0;
     for (const id of nextIds) {
-      if (cursor < yOrder.length && yOrder.get(cursor) === id) {
+      if (cur[cursor] === id) {
         cursor++;
         continue;
       }
       // Is this ID already further down? If so, delete it from there.
-      let foundAt = -1;
-      for (let j = cursor + 1; j < yOrder.length; j++) {
-        if (yOrder.get(j) === id) { foundAt = j; break; }
-      }
+      const foundAt = cur.indexOf(id, cursor + 1);
       if (foundAt >= 0) {
         yOrder.delete(foundAt, 1);
+        cur.splice(foundAt, 1);
       }
       yOrder.insert(cursor, [id]);
+      cur.splice(cursor, 0, id);
       cursor++;
     }
   }, 'local-publish');
