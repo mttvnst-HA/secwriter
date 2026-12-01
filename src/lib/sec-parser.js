@@ -59,96 +59,96 @@ function escapeHtmlText(value) {
     .replace(/>/g, '&gt;');
 }
 
+// Table internals that elemToHtmlNoTab skips at its top level.
+const TABLE_INTERNAL_TAGS = new Set([
+  'TAB', 'WBK', 'TDA', 'ROW', 'CEL', 'DTA', 'COL', 'STS', 'STY', 'ALN'
+]);
+
 /**
  * Convert an XML element to HTML string with semantic mark spans.
+ *
+ * Output is whitespace-collapsed, and each element's content is trimmed.
+ * That used to be done with `.replace(/\s+/g, ' ').trim()` on the joined
+ * string at every recursion level, which rescanned the same text once per
+ * ancestor (O(depth x length)). The emitter below produces the same string
+ * in one pass: a space is written only between two pieces of content in the
+ * same element, and whitespace at the start or end of an element is dropped.
  */
 function elemToHtml(elem) {
-  const parts = [];
-
-  // Traverse childNodes to build HTML
-  for (const node of elem.childNodes) {
-    if (node.nodeType === 3) { // Text node
-      parts.push(escapeHtmlText(node.textContent.replace(/\n/g, ' ')));
-    } else if (node.nodeType === 1) { // Element node
-      const tag = node.tagName;
-
-      if (INLINE_MARK_TAGS.has(tag)) {
-        const cls = `mark-${tag.toLowerCase()}`;
-        const inner = elemToHtml(node);
-        const opt = (tag === 'TAI') ? node.getAttribute('OPT') : null;
-        const optAttr = opt ? ` data-opt="${escapeHtmlAttr(opt)}"` : '';
-        parts.push(`<span class="${cls}"${optAttr}>${inner}</span>`);
-      } else if (tag === 'ADD') {
-        parts.push(`<ins class="mark-add">${elemToHtml(node)}</ins>`);
-      } else if (tag === 'DEL') {
-        parts.push(`<del class="mark-del">${elemToHtml(node)}</del>`);
-      } else if (tag === 'CHG') {
-        parts.push(`<span class="mark-chg">${elemToHtml(node)}</span>`);
-      } else if (INLINE_FORMAT_TAGS.has(tag)) {
-        if (tag === 'BLD' || tag === 'HL3') {
-          parts.push(`<b>${elemToHtml(node)}</b>`);
-        } else if (tag === 'ITA' || tag === 'HL2') {
-          parts.push(`<em>${elemToHtml(node)}</em>`);
-        } else if (tag === 'UND' || tag === 'HL1') {
-          parts.push(`<u>${elemToHtml(node)}</u>`);
-        } else {
-          parts.push(elemToHtml(node));
-        }
-      } else if (SKIP_TAGS.has(tag)) {
-        // Skip
-      } else if (tag === 'SCP' || tag === 'PRA') {
-        parts.push(elemToHtml(node));
-      } else {
-        parts.push(elemToHtml(node));
-      }
-    }
-  }
-  return parts.join('').replace(/\s+/g, ' ').trim();
+  return renderInline(elem, false);
 }
 
 /**
  * Same as elemToHtml but skips TAB children (for TXT blocks that contain embedded tables).
  */
 function elemToHtmlNoTab(elem) {
-  const parts = [];
+  return renderInline(elem, true);
+}
+
+function renderInline(elem, skipTableInternals) {
+  const ctx = { out: [], pending: false, started: false };
+  emitChildren(ctx, elem, skipTableInternals);
+  return ctx.out.join('');
+}
+
+// Write non-whitespace content, preceded by one space if whitespace is pending.
+function emitAtom(ctx, str) {
+  if (ctx.pending) {
+    ctx.out.push(' ');
+    ctx.pending = false;
+  }
+  ctx.out.push(str);
+  ctx.started = true;
+}
+
+// Emit a child element's content as its own trim scope, optionally wrapped.
+function emitScoped(ctx, elem, open, close) {
+  if (open) emitAtom(ctx, open);
+  const outerStarted = ctx.started;
+  ctx.started = false;
+  emitChildren(ctx, elem, false);
+  if (ctx.started) ctx.pending = false; // trailing whitespace inside elem
+  ctx.started = outerStarted || ctx.started;
+  if (close) ctx.out.push(close);
+}
+
+function emitChildren(ctx, elem, skipTableInternals) {
   for (const node of elem.childNodes) {
-    if (node.nodeType === 3) {
-      parts.push(escapeHtmlText(node.textContent.replace(/\n/g, ' ')));
-    } else if (node.nodeType === 1) {
+    if (node.nodeType === 3) { // Text node
+      const words = node.textContent.split(/\s+/);
+      for (let i = 0; i < words.length; i++) {
+        if (i > 0 && ctx.started) ctx.pending = true;
+        if (words[i]) emitAtom(ctx, escapeHtmlText(words[i]));
+      }
+    } else if (node.nodeType === 1) { // Element node
       const tag = node.tagName;
-      if (tag === 'TAB' || tag === 'WBK' || tag === 'TDA' || tag === 'ROW' ||
-          tag === 'CEL' || tag === 'DTA' || tag === 'COL' || tag === 'STS' ||
-          tag === 'STY' || tag === 'ALN') {
+
+      if (skipTableInternals && TABLE_INTERNAL_TAGS.has(tag)) {
         // Skip table internals
       } else if (INLINE_MARK_TAGS.has(tag)) {
         const cls = `mark-${tag.toLowerCase()}`;
         const opt = (tag === 'TAI') ? node.getAttribute('OPT') : null;
-        const optAttr = opt ? ` data-opt="${escapeHtmlAttr(opt)}"` : '';
-        parts.push(`<span class="${cls}"${optAttr}>${elemToHtml(node)}</span>`);
+        const optAttr = opt ? ` data-opt="${escapeHtmlAttr(opt).replace(/\s+/g, ' ')}"` : '';
+        emitScoped(ctx, node, `<span class="${cls}"${optAttr}>`, '</span>');
       } else if (tag === 'ADD') {
-        parts.push(`<ins class="mark-add">${elemToHtml(node)}</ins>`);
+        emitScoped(ctx, node, '<ins class="mark-add">', '</ins>');
       } else if (tag === 'DEL') {
-        parts.push(`<del class="mark-del">${elemToHtml(node)}</del>`);
+        emitScoped(ctx, node, '<del class="mark-del">', '</del>');
       } else if (tag === 'CHG') {
-        parts.push(`<span class="mark-chg">${elemToHtml(node)}</span>`);
-      } else if (INLINE_FORMAT_TAGS.has(tag)) {
-        if (tag === 'BLD' || tag === 'HL3') {
-          parts.push(`<b>${elemToHtml(node)}</b>`);
-        } else if (tag === 'ITA' || tag === 'HL2') {
-          parts.push(`<em>${elemToHtml(node)}</em>`);
-        } else if (tag === 'UND' || tag === 'HL1') {
-          parts.push(`<u>${elemToHtml(node)}</u>`);
-        } else {
-          parts.push(elemToHtml(node));
-        }
+        emitScoped(ctx, node, '<span class="mark-chg">', '</span>');
+      } else if (tag === 'BLD' || tag === 'HL3') {
+        emitScoped(ctx, node, '<b>', '</b>');
+      } else if (tag === 'ITA' || tag === 'HL2') {
+        emitScoped(ctx, node, '<em>', '</em>');
+      } else if (tag === 'UND' || tag === 'HL1') {
+        emitScoped(ctx, node, '<u>', '</u>');
       } else if (SKIP_TAGS.has(tag)) {
         // Skip
       } else {
-        parts.push(elemToHtml(node));
+        emitScoped(ctx, node, null, null);
       }
     }
   }
-  return parts.join('').replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -207,8 +207,12 @@ function extractTable(tabElem) {
   // Extract cell fill styles from STS > STY > INT
   const styles = {};
   const stsElem = tabElem.querySelector('STS');
+  // Only direct children are read here and for ROW / CEL below (the only
+  // shape in reference/UFGS_M). Descendant queries per nested element made
+  // a chain of nested STY / ROW / CEL cost quadratic time.
   if (stsElem) {
-    for (const styElem of stsElem.querySelectorAll('STY')) {
+    for (const styElem of stsElem.children) {
+      if (styElem.tagName !== 'STY') continue;
       const sid = styElem.getAttribute('SID');
       const intElem = styElem.querySelector('INT');
       if (sid && intElem) {
@@ -231,11 +235,13 @@ function extractTable(tabElem) {
 
   // Extract row heights and cell data from ROW elements
   const rowHeights = [];
-  for (const rowElem of tda.querySelectorAll('ROW')) {
+  for (const rowElem of tda.children) {
+    if (rowElem.tagName !== 'ROW') continue;
     const h = rowElem.getAttribute('HEIGHT');
     rowHeights.push(h ? parseFloat(h) : null);
     const cells = [];
-    for (const cel of rowElem.querySelectorAll(':scope > CEL')) {
+    for (const cel of rowElem.children) {
+      if (cel.tagName !== 'CEL') continue;
       const mergeAcross = cel.getAttribute('MERGEACROSS');
       const dta = cel.querySelector('DTA');
       const styleId = cel.getAttribute('STYLEID') || undefined;
