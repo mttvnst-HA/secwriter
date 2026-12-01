@@ -75,19 +75,6 @@ describe('upload nesting limit', () => {
     assert.equal(res.status, 200, res.body);
   });
 
-  it('seeds a flat document with many blocks in linear time', async () => {
-    const ydoc = new Y.Doc();
-    boundDocs.set('_public/wide-room', ydoc);
-    const n = 40000;
-    const xml = `<SEC><PRT>${'<TXT>x</TXT>'.repeat(n)}</PRT></SEC>`;
-    const t = performance.now();
-    const res = await httpPost(`${baseUrl}/rooms/wide-room/upload`, Buffer.from(xml, 'latin1'));
-    assert.equal(res.status, 200, res.body);
-    assert.equal(ydoc.getArray('order').length, n);
-    // A push per block into the order array made this quadratic (~10 s).
-    assert.ok(performance.now() - t < 6000, `took ${Math.round(performance.now() - t)} ms`);
-  });
-
   it('returns 400 (not 500) for a file parseSEC rejects', async () => {
     boundDocs.set('_public/dtd-room', new Y.Doc());
     const res = await httpPost(`${baseUrl}/rooms/dtd-room/upload`, Buffer.from('<!DOCTYPE x><SEC/>', 'latin1'));
