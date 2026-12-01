@@ -26,6 +26,7 @@
  */
 
 import { readTextDelta, boundedAttr, checkRenderBudget, chargeRenderBudget } from './ytext-delta.js';
+import { safeCssColor } from './css-color.js';
 
 /**
  * Escape special HTML characters in text content.
@@ -112,7 +113,7 @@ function buildTags(attrs) {
   // Layer 2: revision
   if (attrs.revision) {
     const rev = attrs.revision;
-    const authorColor = boundedAttr(attrs.revisionAuthorColor);
+    const authorColor = safeCssColor(boundedAttr(attrs.revisionAuthorColor));
     const authorId = boundedAttr(attrs.revisionAuthor);
     const styleAttr = authorColor
       ? ` style="--author-color:${escapeAttr(authorColor)}"`

@@ -37,6 +37,7 @@ import { schema, INLINE_MARK_KINDS, VALID_MARKS } from './pm-schema.js';
 // slot-shape imports NOTHING (no yjs), so this stays safe to dynamic-import
 // into the CJS server bundle — see that module's header + the note below.
 import { isXmlFragmentSlot, isTextSlot, isYXmlElementNode } from './slot-shape.js';
+import { safeCssColor } from './css-color.js';
 import {
   readTextDelta, TextDeltaBudgetError, boundedAttr, checkRenderBudget, chargeRenderBudget,
 } from './ytext-delta.js';
@@ -122,7 +123,7 @@ function buildTags(attrs) {
   for (const [key, tag, cls] of REV_WRAPPERS) {
     const rev = attrs[key];
     if (!rev) continue;
-    const authorColor = boundedAttr(rev.authorColor);
+    const authorColor = safeCssColor(boundedAttr(rev.authorColor));
     const authorId = boundedAttr(rev.authorId);
     const styleAttr = authorColor
       ? ` style="--author-color:${escapeAttr(authorColor)}"`

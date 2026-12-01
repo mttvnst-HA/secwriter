@@ -49,8 +49,8 @@ describe('yTextToHtml', () => {
       { insert: 'text', attributes: { revision: 'add', revisionAuthorColor: 'hsl(0,0%,0%)" onmouseover="alert(1)' } },
     ]);
     const colorHtml = yTextToHtml(xssColor);
-    // The " chars in the injected value are escaped to &quot; — attribute can't break out
-    expect(colorHtml).toContain('--author-color:hsl(0,0%,0%)&quot; onmouseover=&quot;alert(1)');
+    // Not a plain color (safeCssColor), so no style attribute at all.
+    expect(colorHtml).toBe('<ins class="mark-add">text</ins>');
     expect(colorHtml).not.toMatch(/style="[^"]*"[^"]*onmouseover/);
 
     // revisionAuthor injection

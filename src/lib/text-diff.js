@@ -6,6 +6,7 @@
  */
 
 import { htmlToPlainText } from './html-text.js';
+import { safeCssColor } from './css-color.js';
 
 /**
  * Split text into word tokens (preserving whitespace boundaries).
@@ -202,8 +203,9 @@ function applyAuthorToElement(el, author) {
   if (!el || !author) return;
   if (author.id) el.setAttribute('data-author-id', String(author.id));
   if (author.name) el.setAttribute('data-author-name', String(author.name));
-  if (author.color) {
-    el.setAttribute('data-author-color', String(author.color));
+  const color = safeCssColor(author.color);
+  if (color) {
+    el.setAttribute('data-author-color', color);
     // Use setAttribute('style', ...) rather than .style.setProperty because
     // linkedom's style object doesn't support setProperty cleanly.
     // Defensive: strip any prior `--author-color` declaration before
@@ -216,7 +218,7 @@ function applyAuthorToElement(el, author) {
       .map((d) => d.trim())
       .filter((d) => d && !d.startsWith('--author-color'))
       .join('; ');
-    const varDecl = `--author-color: ${author.color}`;
+    const varDecl = `--author-color: ${color}`;
     el.setAttribute('style', prev ? `${prev}; ${varDecl}` : varDecl);
   }
 }
