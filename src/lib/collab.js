@@ -305,11 +305,11 @@ function yMapToBlock(yMap) {
   // keystroke by handleAfterTx for ySyncPluginKey-origin transactions; the
   // cache makes every UNCHANGED block a hit, so a single keystroke re-derives
   // only the one mutated slot instead of all N (was 18.8 ms at 1200 blocks).
-  if (isReadableSlot(yHtml)) {
-    block.html = getCachedHtml(yHtml);
-  } else {
-    block.html = (typeof yHtml === 'string') ? yHtml : '';
-  }
+  // Any other slot shape (including a bare string written by a peer speaking
+  // the Yjs protocol directly) is treated as empty: block html must only come
+  // from our own fragment/text converters, never be forwarded verbatim to the
+  // serializer or the renderers.
+  block.html = isReadableSlot(yHtml) ? getCachedHtml(yHtml) : '';
   // Table: nested CRDT or legacy JSON string
   const rawTable = yMap.get('table');
   if (rawTable) {

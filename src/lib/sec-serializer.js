@@ -231,8 +231,12 @@ function serializeTbl(block) {
         depth++;
         i += 3;
       } else if (lowerHtml.startsWith('<b ', i)) {
+        // An unterminated `<b ` (no later `>`) used to reset i to 0 via
+        // indexOf(-1) + 1 and loop forever. Stop scanning instead.
+        const gt = html.indexOf('>', i);
+        if (gt < 0) break;
         depth++;
-        i = html.indexOf('>', i) + 1;
+        i = gt + 1;
       } else if (lowerHtml.startsWith('</b>', i)) {
         depth--;
         if (depth === 0) {
