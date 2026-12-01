@@ -136,6 +136,25 @@ test('store records a persist failure for a text slot over the render budget', a
   assert.equal(roomHealth.get('tenantA/room1').persistFailures, 1);
 });
 
+test('store fails only the room whose rendered html exceeds the store budget', async () => {
+  // 1M '&' chars render to 5M chars, over the per-slot html budget, though
+  // the doc is ~1 MB. The store fails before parsing; other rooms still store.
+  const storage = makeStorage();
+  const wrote = [];
+  storage.writeRoom = async (t, r) => { wrote.push(r); };
+  const roomHealth = new Map();
+  const db = new SecWriterDatabase({ storage, roomHealth, maxDocBytes: 8 * 1024 * 1024, log: { warn() {}, error() {} } });
+  const big = new Y.Doc();
+  seedRoomFromBlocks(big, [{ id: 'b1', type: 'txt', part: 1, depth: 0, html: '&'.repeat(1024 * 1024) }]);
+  const ok = await db.store({ documentName: 'tenantA/big', document: big, state: Y.encodeStateAsUpdate(big) });
+  assert.equal(ok, false);
+  assert.equal(roomHealth.get('tenantA/big').persistFailures, 1);
+  const small = new Y.Doc();
+  seedRoomFromBlocks(small, [{ id: 'b1', type: 'txt', part: 1, depth: 0, html: 'fine' }]);
+  assert.equal(await db.store({ documentName: 'tenantA/small', document: small, state: Y.encodeStateAsUpdate(small) }), true);
+  assert.deepEqual(wrote, ['small']);
+});
+
 test('store increments roomHealth.persistFailures on writeRoom error', async () => {
   const storage = makeStorage();
   storage.writeRoom = async () => { throw new Error('S3 down'); };

@@ -25,6 +25,7 @@
 import { pmFragmentToHtml } from './pmdoc-html.js';
 import { yTextToHtml } from './ytext-html.js';
 import { isXmlFragmentSlot, isTextSlot } from './slot-shape.js';
+import { chargeRenderBudget } from './ytext-delta.js';
 
 const cache = new WeakMap();
 
@@ -65,6 +66,9 @@ export function getCachedHtml(yHtml) {
   if (entry.dirty) {
     entry.html = deriveHtml(yHtml);
     entry.dirty = false;
+  } else {
+    // A fresh derive charged the render budget itself; a hit must too.
+    chargeRenderBudget(entry.html.length);
   }
   return entry.html;
 }

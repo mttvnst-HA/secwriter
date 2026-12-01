@@ -27,6 +27,43 @@ export const MAX_TEXT_ATTRS = 32;
 
 export class TextDeltaBudgetError extends Error {}
 
+// Mark attribute values (comment id, revision author/color, TAI option) are
+// copied into EVERY rendered run's opening tag, so the renderers drop any that
+// is not a short string. Real values are under 100 chars; same bound as the
+// migration broker (server/migrate-pm-substrate.cjs).
+export const MAX_MARK_ATTR_CHARS = 256;
+export function boundedAttr(value) {
+  return typeof value === 'string' && value.length <= MAX_MARK_ATTR_CHARS ? value : null;
+}
+
+// Rendered-html budget, active only inside withRenderBudget (the server store
+// path). The run cap is per text node; a slot holds many and a room many
+// slots, so this bounds the total. Renderers call checkRenderBudget with the
+// slot's html length after each run and chargeRenderBudget once at the end;
+// pm-fragment-cache charges cache hits.
+let renderBudget = null;
+
+export function withRenderBudget(maxSlotChars, maxRoomChars, fn) {
+  const prev = renderBudget;
+  renderBudget = { maxSlotChars, roomLeft: maxRoomChars };
+  try {
+    return fn();
+  } finally {
+    renderBudget = prev;
+  }
+}
+
+export function checkRenderBudget(slotChars) {
+  if (renderBudget && (slotChars > renderBudget.maxSlotChars || slotChars > renderBudget.roomLeft)) {
+    throw new TextDeltaBudgetError('rendered html exceeds budget');
+  }
+}
+
+export function chargeRenderBudget(slotChars) {
+  checkRenderBudget(slotChars);
+  if (renderBudget) renderBudget.roomLeft -= slotChars;
+}
+
 // Yjs content refs (item.content.getRef()).
 const REF_STRING = 4;
 const REF_EMBED = 5;

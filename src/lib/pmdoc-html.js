@@ -37,7 +37,9 @@ import { schema, INLINE_MARK_KINDS, VALID_MARKS } from './pm-schema.js';
 // slot-shape imports NOTHING (no yjs), so this stays safe to dynamic-import
 // into the CJS server bundle — see that module's header + the note below.
 import { isXmlFragmentSlot, isTextSlot, isYXmlElementNode } from './slot-shape.js';
-import { readTextDelta, TextDeltaBudgetError } from './ytext-delta.js';
+import {
+  readTextDelta, TextDeltaBudgetError, boundedAttr, checkRenderBudget, chargeRenderBudget,
+} from './ytext-delta.js';
 
 // ── HTML emission helpers (byte-identical to ytext-html.js for single-kind) ──
 //
@@ -102,9 +104,10 @@ function buildTags(attrs) {
   const closeParts = [];
 
   // Layer 1 (outermost): comment.
-  if (attrs.comment) {
+  const commentId = boundedAttr(attrs.comment);
+  if (commentId) {
     const cls = attrs.commentResolved ? 'mark-comment-resolved' : 'mark-comment';
-    openParts.push(`<span class="${cls}" data-comment-id="${escapeAttr(attrs.comment)}">`);
+    openParts.push(`<span class="${cls}" data-comment-id="${escapeAttr(commentId)}">`);
     closeParts.unshift('</span>');
   }
 
@@ -119,11 +122,13 @@ function buildTags(attrs) {
   for (const [key, tag, cls] of REV_WRAPPERS) {
     const rev = attrs[key];
     if (!rev) continue;
-    const styleAttr = rev.authorColor
-      ? ` style="--author-color:${escapeAttr(rev.authorColor)}"`
+    const authorColor = boundedAttr(rev.authorColor);
+    const authorId = boundedAttr(rev.authorId);
+    const styleAttr = authorColor
+      ? ` style="--author-color:${escapeAttr(authorColor)}"`
       : '';
-    const authorIdAttr = rev.authorId
-      ? ` data-author-id="${escapeAttr(rev.authorId)}"`
+    const authorIdAttr = authorId
+      ? ` data-author-id="${escapeAttr(authorId)}"`
       : '';
     openParts.push(`<${tag} class="${cls}"${authorIdAttr}${styleAttr}>`);
     closeParts.unshift(`</${tag}>`);
@@ -133,9 +138,8 @@ function buildTags(attrs) {
   // class-name injection from peers carrying unexpected `kind` values).
   if (attrs.mark && VALID_MARKS.has(attrs.mark)) {
     const markClass = `mark-${attrs.mark}`;
-    const dataOpt = (attrs.mark === 'tai' && attrs.markOption)
-      ? ` data-opt="${escapeAttr(attrs.markOption)}"`
-      : '';
+    const markOption = attrs.mark === 'tai' ? boundedAttr(attrs.markOption) : null;
+    const dataOpt = markOption ? ` data-opt="${escapeAttr(markOption)}"` : '';
     openParts.push(`<span class="${markClass}"${dataOpt}>`);
     closeParts.unshift('</span>');
   }
@@ -180,7 +184,9 @@ function deltasToHtml(deltas) {
     const attrs = d.attributes || {};
     const { open, close } = buildTags(attrs);
     html += open + escapeHtml(d.insert).replace(/\n/g, '<br>') + close;
+    checkRenderBudget(html.length);
   }
+  chargeRenderBudget(html.length);
   return html;
 }
 
