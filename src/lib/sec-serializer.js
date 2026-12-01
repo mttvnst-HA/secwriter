@@ -114,13 +114,25 @@ function htmlToSgml(html) {
   return walkNodeToSgml(doc.documentElement);
 }
 
+// Table values come from collaborators (Yjs table maps) and uploaded files.
+// Counts are bounded before they drive a loop, and only numbers are written
+// into attributes. reference/UFGS_M peaks at 18 columns.
+const MAX_TABLE_COLUMNS = 256;
+const toCount = (v) => (Number.isInteger(v) && v > 0 ? v : 0);
+
 /**
  * Serialize a table block back to SEC TAB XML.
  */
 function serializeTable(table) {
-  if (!table || !table.rows || table.rows.length === 0) return '';
+  if (!table || !Array.isArray(table.rows) || table.rows.length === 0) return '';
 
-  const cols = table.columns || (table.rows[0] || []).reduce((sum, c) => sum + (c?.colspan || 1), 0);
+  const rows = table.rows.map((r) => (Array.isArray(r) ? r : []));
+  const colWidths = Array.isArray(table.colWidths) ? table.colWidths : [];
+  const rowHeights = Array.isArray(table.rowHeights) ? table.rowHeights : [];
+  const cols = Math.min(
+    toCount(table.columns) || rows[0].reduce((sum, c) => sum + (toCount(c?.colspan) || 1), 0),
+    MAX_TABLE_COLUMNS,
+  );
   const lines = [];
   lines.push('<TAB BORDERS="0">');
   lines.push('<WBK>');
@@ -129,26 +141,27 @@ function serializeTable(table) {
   lines.push('         <ALN VERTICAL="BOTTOM"/>');
   lines.push('      </STY>');
   lines.push('   </STS>');
-  lines.push(`   <TDA COLUMNCOUNT="${cols}" ROWCOUNT="${table.rows.length}">`);
+  lines.push(`   <TDA COLUMNCOUNT="${cols}" ROWCOUNT="${rows.length}">`);
 
   // Column definitions
   for (let i = 0; i < cols; i++) {
-    const w = table.colWidths?.[i] ?? Math.round(450 / cols * 100) / 100;
+    const w = Number.isFinite(colWidths[i]) ? colWidths[i] : Math.round(450 / cols * 100) / 100;
     lines.push(`      <COL STYLEID="s50" AUTOWIDTH="0" WIDTH="${w}"/>`);
   }
 
   // Rows
-  for (let rowIdx = 0; rowIdx < table.rows.length; rowIdx++) {
-    const row = table.rows[rowIdx];
-    const h = table.rowHeights?.[rowIdx];
-    if (h != null) {
+  for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
+    const row = rows[rowIdx];
+    const h = rowHeights[rowIdx];
+    if (Number.isFinite(h)) {
       lines.push(`      <ROW AUTOHEIGHT="0" HEIGHT="${h.toFixed(2)}">`);
     } else {
       lines.push('      <ROW>');
     }
     for (const cell of row) {
-      const mergeAttr = cell.colspan > 1 ? ` MERGEACROSS="${cell.colspan - 1}"` : '';
-      const cellContent = htmlToSgml(cell.text || '');
+      const span = toCount(cell?.colspan);
+      const mergeAttr = span > 1 ? ` MERGEACROSS="${span - 1}"` : '';
+      const cellContent = htmlToSgml(typeof cell?.text === 'string' ? cell.text : '');
       if (cellContent) {
         lines.push(`         <CEL${mergeAttr} STYLEID="s50">`);
         lines.push(`<DTA TYPE="STRING">${cellContent}</DTA>`);

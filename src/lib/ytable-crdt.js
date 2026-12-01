@@ -18,6 +18,17 @@ import * as Y from 'yjs';
 import { applyHtmlToYText, yTextToHtml, seedYTextFromHtml } from './ytext-html.js';
 import { isTextSlot } from './slot-shape.js';
 
+/** JSON.parse a string field; undefined when it is missing, malformed or fails isValid. */
+function parseJsonField(str, isValid) {
+  if (typeof str !== 'string') return undefined;
+  try {
+    const v = JSON.parse(str);
+    return isValid(v) ? v : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Populate an attached Y.Map row with cells. yRow MUST already be attached
  * to its parent Y.Array (otherwise the inner Y.Map/Y.Text operations may
@@ -97,18 +108,22 @@ export function tableToYStructure(yMap, tableData) {
  * @returns {{ columns: number, rows: Array, colWidths?: number[], rowHeights?: number[], styles?: object }}
  */
 export function yStructureToTable(yMap) {
-  const columns = yMap.get('columns') || 0;
+  // A peer can store any value in these keys, and a JSON.parse throw here
+  // failed every server store of the room. Keep only well-formed values.
+  const rawColumns = yMap.get('columns');
+  const columns = Number.isInteger(rawColumns) && rawColumns > 0 ? rawColumns : 0;
 
   const result = { columns, rows: [] };
 
-  const colWidthsStr = yMap.get('colWidths');
-  if (colWidthsStr !== undefined) result.colWidths = JSON.parse(colWidthsStr);
+  const colWidths = parseJsonField(yMap.get('colWidths'), Array.isArray);
+  if (colWidths !== undefined) result.colWidths = colWidths;
 
-  const rowHeightsStr = yMap.get('rowHeights');
-  if (rowHeightsStr !== undefined) result.rowHeights = JSON.parse(rowHeightsStr);
+  const rowHeights = parseJsonField(yMap.get('rowHeights'), Array.isArray);
+  if (rowHeights !== undefined) result.rowHeights = rowHeights;
 
-  const stylesStr = yMap.get('styles');
-  if (stylesStr !== undefined) result.styles = JSON.parse(stylesStr);
+  const styles = parseJsonField(yMap.get('styles'),
+    (v) => v !== null && typeof v === 'object' && !Array.isArray(v));
+  if (styles !== undefined) result.styles = styles;
 
   const yRows = yMap.get('rows');
   if (!yRows || typeof yRows.toArray !== 'function') return result;
