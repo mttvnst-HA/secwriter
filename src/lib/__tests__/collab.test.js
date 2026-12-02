@@ -429,6 +429,20 @@ describe('collab — yMeta (M3)', () => {
       sectionTitle: 'EARTHWORK',
       date: '08/23',
     });
+
+    // A peer replaces values with types that fail the check: the keys are
+    // reported as undefined (not omitted), so App's { ...prev, ...remote }
+    // merge clears the stale value instead of keeping it.
+    yMeta.set('sectionTitle', new Y.XmlText('x'));
+    yMeta.set('mta', new Y.Map());
+    const remote = readYMeta(yMeta);
+    expect(Object.keys(remote).sort()).toEqual(['date', 'mta', 'sectionNumber', 'sectionTitle']);
+    expect(remote.sectionTitle).toBeUndefined();
+    expect(remote.mta).toBeUndefined();
+    expect(remote.sectionNumber).toBe('31 00 00');
+    const merged = { ...{ sectionTitle: 'EARTHWORK', mta: { A: 'B' } }, ...remote };
+    expect(merged.sectionTitle).toBeUndefined();
+    expect(merged.mta).toBeUndefined();
   });
 
   it('local meta edit after remote update propagates + first-join guard (A1, I-3)', () => {
