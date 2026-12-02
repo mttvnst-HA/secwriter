@@ -140,6 +140,31 @@ describe('HTTP endpoints', () => {
     const body = resp.body.toString();
     assert.ok(body.includes('<?xml'));
     assert.ok(body.includes('Hello'));
+
+    // Filename from a live doc's peer-written sectionNumber: a normal value is
+    // kept; unsafe header chars are stripped; a non-string falls back.
+    const Y = require('yjs');
+    const { buildCompositeDocName } = require('../storage-shared.cjs');
+    const composite = buildCompositeDocName('_public', 'test-room');
+    const cases = [
+      ['01 33 00.00 20', 'attachment; filename="01_33_00.00_20.SEC"'],
+      ['31 00 00"\r\nX-Evil: 1—', 'attachment; filename="31_00_00_X-Evil_1.SEC"'],
+      ['"—"', 'attachment; filename="test-room.SEC"'],
+      [new Y.XmlText('31 00 00'), 'attachment; filename="test-room.SEC"'],
+    ];
+    try {
+      for (const [sn, expected] of cases) {
+        const ydoc = new Y.Doc();
+        ydoc.getMap('meta').set('sectionNumber', sn);
+        boundDocs.set(composite, ydoc);
+        const r = await httpGet(`${baseUrl}/rooms/test-room/sec`);
+        assert.strictEqual(r.status, 200);
+        assert.strictEqual(r.headers['content-disposition'], expected);
+        assert.strictEqual(r.headers['x-evil'], undefined);
+      }
+    } finally {
+      boundDocs.delete(composite);
+    }
   });
 
   it('GET /rooms/:roomId/comments returns JSON with comment data', async () => {

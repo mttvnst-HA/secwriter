@@ -458,8 +458,12 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           if (ydoc) {
             try {
               const yMeta = ydoc.getMap('meta');
-              const sn = yMeta.get('sectionNumber');
-              if (sn) fileName = `${sn.replace(/\s+/g, '_')}.SEC`;
+              // Peer-written: only a bounded string, reduced to filename-safe
+              // ASCII so a quote, CR/LF or non-latin1 char can't break the
+              // header (writeHead throws on invalid chars -> 500).
+              const sn = listingMetaString(yMeta.get('sectionNumber'));
+              const safe = sn && sn.replace(/\s+/g, '_').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 128);
+              if (safe) fileName = `${safe}.SEC`;
             } catch { /* use default */ }
           }
           res.writeHead(200, {

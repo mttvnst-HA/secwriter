@@ -414,3 +414,22 @@ describe('two-doc CRDT merge', () => {
     expect(r1).toContain('<b>');
   });
 });
+
+describe('applyHtmlToYText with a peer embed in the Y.Text', () => {
+  // A peer can embed JSON or a shared type; yTextToHtml never renders it, so
+  // the html the editor publishes back lacks it. The diff must not crash and
+  // must keep later positions aligned with the Y.Text (an embed is length 1).
+  it.each([
+    ['JSON embed', () => ({ a: 1 })],
+    ['shared-type embed', () => new Y.XmlText('x')],
+  ])('%s: edits after the embed land in place and the embed is removed', (_name, makeEmbed) => {
+    const ydoc = new Y.Doc();
+    const yText = ydoc.getText('t');
+    yText.insert(0, 'beforeafter');
+    yText.insertEmbed(6, makeEmbed());
+
+    expect(yTextToHtml(yText)).toBe('beforeafter');
+    expect(() => applyHtmlToYText(yText, 'before after!')).not.toThrow();
+    expect(yText.toDelta()).toEqual([{ insert: 'before after!' }]);
+  });
+});
