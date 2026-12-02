@@ -438,6 +438,15 @@ describe('serializeSEC', () => {
     expect(xml).toContain('</ADD>');
   });
 
+  it('keeps tbl body text when THD holds characters toLowerCase lengthens', () => {
+    // U+0130 lowercases to two code units; indices from a fully lowercased
+    // copy used to land past the real `</b>` and drop the body text.
+    const xml = serializeSEC([{ id: '1', type: 'tbl', part: 1, depth: 1,
+      html: '<B>İİİİ</B>tail' }], META);
+    expect(xml).toContain('<THD>İİİİ</THD>');
+    expect(xml).toContain('tail');
+  });
+
   // ─── ATT inline mark ──────────────────────────────────────────
 
   it('serializes ATT inline marks', () => {

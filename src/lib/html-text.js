@@ -44,7 +44,10 @@ export function stripTags(html, replacement = '') {
   let result = html;
   do {
     prev = result;
-    result = result.replace(/<[^>]*>/g, replacement);
+    // No tag can start after the last '>', so leave that tail out of the
+    // regex: scanning a long run of '<' with no '>' after it is quadratic.
+    const end = result.lastIndexOf('>') + 1;
+    result = result.slice(0, end).replace(/<[^>]*>/g, replacement) + result.slice(end);
   } while (result !== prev);
   return result;
 }

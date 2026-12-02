@@ -225,7 +225,9 @@ function serializeTbl(block) {
     let depth = 0;
     let i = 0;
     let endIdx = -1;
-    const lowerHtml = html.toLowerCase();
+    // ASCII-only lowercase: toLowerCase() can lengthen the string (e.g. U+0130
+    // becomes two code units), which would misalign indices used on `html`.
+    const lowerHtml = html.replace(/[A-Z]+/g, s => s.toLowerCase());
     while (i < html.length) {
       if (lowerHtml.startsWith('<b>', i)) {
         depth++;
