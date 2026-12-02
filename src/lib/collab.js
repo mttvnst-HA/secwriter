@@ -793,7 +793,12 @@ export function yBlocksToArray(yOrder, yStore) {
     if (typeof id !== 'string' || seen.has(id)) continue;
     seen.add(id);
     const ymap = yStore.get(id);
-    if (ymap) out.push(yMapToBlock(ymap));
+    // Peers choose the slot's type. Read only a Y.Map (the one Yjs type with
+    // get() and no toArray(); duck-typed for the server's CJS yjs): a string
+    // or other value made yMapToBlock throw and failed the whole room.
+    if (ymap && typeof ymap.get === 'function' && typeof ymap.toArray !== 'function') {
+      out.push(yMapToBlock(ymap));
+    }
   }
   return out;
 }

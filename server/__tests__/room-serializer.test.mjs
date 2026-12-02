@@ -572,3 +572,33 @@ describe('serializeRoom - REF block from a server (CJS yjs) document', () => {
     assert.equal(secText.match(/<RID>/g).length, 2);
   });
 });
+
+describe('serializeRoom - store slots that are not a Y.Map', () => {
+  it('skips the bad slots and still exports the valid blocks', async () => {
+    const Y = require_('yjs');
+    const ydoc = new Y.Doc();
+    ydoc.transact(() => {
+      const store = ydoc.getMap('store');
+      const b = new Y.Map();
+      store.set('b1', b);
+      b.set('id', 'b1');
+      b.set('type', 'txt');
+      b.set('part', 1);
+      b.set('depth', 0);
+      const html = new Y.Text();
+      b.set('html', html);
+      html.insert(0, 'Valid block text.');
+      // A peer chooses each slot's type; none of these is a block map.
+      store.set('s1', 'x');
+      store.set('s2', 42);
+      store.set('s3', new Y.Array());
+      store.set('s4', new Y.Text('t'));
+      store.set('s5', new Y.XmlFragment());
+      store.set('s6', { id: 's6', type: 'txt' });
+      ydoc.getArray('order').push(['s1', 's2', 'b1', 's3', 's4', 's5', 's6']);
+    });
+
+    const { secBytes } = await serializeRoom(ydoc);
+    assert.ok(Buffer.from(secBytes).toString('latin1').includes('Valid block text.'));
+  });
+});
