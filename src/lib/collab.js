@@ -821,6 +821,21 @@ export function seedYBlocks(ydoc, yOrder, yStore, blocks) {
 }
 
 /**
+ * Run a read of peer-written text, returning null (with a warning) when it
+ * is over the text budget (ytext-delta.js), so a browser caller can skip
+ * that read instead of failing the whole publish or render.
+ */
+export function readUnlessOverBudget(read) {
+  try {
+    return read();
+  } catch (err) {
+    if (!(err instanceof TextDeltaBudgetError)) throw err;
+    console.warn('[collab] skipped a read: text exceeds the size budget');
+    return null;
+  }
+}
+
+/**
  * Update an existing Y.Map in place from a plain block object. Preserves
  * the Y.Text instance so CRDT identity / history / concurrent edits on
  * unchanged blocks are not disturbed.
@@ -846,13 +861,16 @@ function updateYMapFromBlock(ymap, block) {
       ymap.set('table', yTable);
       tableToYStructure(yTable, block.table);
     } else {
-      // Existing CRDT structure: diff for cell-only vs structural
-      const prevTable = yStructureToTable(curTableYMap);
-      const diff = diffTableForPublish(prevTable, block.table);
-      if (diff.type === 'structural') {
-        tableToYStructure(curTableYMap, block.table);
-      } else if (diff.changes.length > 0) {
-        applyTableCellEdits(curTableYMap, diff.changes);
+      // Existing CRDT structure: diff for cell-only vs structural. An
+      // unreadable (over-budget) table is left as stored.
+      const prevTable = readUnlessOverBudget(() => yStructureToTable(curTableYMap));
+      if (prevTable) {
+        const diff = diffTableForPublish(prevTable, block.table);
+        if (diff.type === 'structural') {
+          tableToYStructure(curTableYMap, block.table);
+        } else if (diff.changes.length > 0) {
+          applyTableCellEdits(curTableYMap, diff.changes);
+        }
       }
     }
   } else if (curTableYMap) {
@@ -868,8 +886,9 @@ function updateYMapFromBlock(ymap, block) {
       ymap.set('ref', yRef);
       refToYStructure(yRef, block.ref);
     } else {
-      const prevRef = yStructureToRef(curRefYMap);
-      applyRefEdits(curRefYMap, prevRef, block.ref);
+      // An unreadable (over-budget) ref is left as stored.
+      const prevRef = readUnlessOverBudget(() => yStructureToRef(curRefYMap));
+      if (prevRef) applyRefEdits(curRefYMap, prevRef, block.ref);
     }
   } else if (curRefYMap) {
     ymap.delete('ref');

@@ -44,7 +44,7 @@ import * as Blocks from "./lib/blocks.js";
 import * as linting from "./lib/linting.js";
 import { encodeSidecar, decodeSidecar, decodeSidecarV2, projectDecoded, fingerprintBlock } from "./lib/lint-sidecar.js";
 import INITIAL_BLOCKS from "./data/sample-31-00-00.json";
-import { getRoomFromUrl, buildRoomUrl, stripRoomFromUrl, generateRoomId, DEFAULT_HTTP_URL, applyBlocksToYDoc, yBlocksToArray } from "./lib/collab.js";
+import { getRoomFromUrl, buildRoomUrl, stripRoomFromUrl, generateRoomId, DEFAULT_HTTP_URL, applyBlocksToYDoc, yBlocksToArray, readUnlessOverBudget } from "./lib/collab.js";
 import { useCollabSession } from "./hooks/useCollabSession.js";
 import { useBlockActions } from "./hooks/useBlockActions.js";
 import { useFileSession } from "./hooks/useFileSession.js";
@@ -1369,7 +1369,8 @@ export default function SpecEditor() {
           // from the substrate. In-room mode gets this for free via
           // session.onBlocksReceived.
           if (!inRoomRef.current) {
-            setBlocksDirect(yBlocksToArray(localSubstrate.yOrder, localSubstrate.yStore));
+            const next = readUnlessOverBudget(() => yBlocksToArray(localSubstrate.yOrder, localSubstrate.yStore));
+            if (next) setBlocksDirect(next);
           }
         }
       } else if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || (e.key === 'z' && e.shiftKey))) {
@@ -1378,7 +1379,8 @@ export default function SpecEditor() {
           // In-room: onBlocksReceived bridges substrate → blocks.
         } else if (localUndo.tryRedo()) {
           if (!inRoomRef.current) {
-            setBlocksDirect(yBlocksToArray(localSubstrate.yOrder, localSubstrate.yStore));
+            const next = readUnlessOverBudget(() => yBlocksToArray(localSubstrate.yOrder, localSubstrate.yStore));
+            if (next) setBlocksDirect(next);
           }
         }
       } else if ((e.ctrlKey || e.metaKey) && e.key === 'f') {
