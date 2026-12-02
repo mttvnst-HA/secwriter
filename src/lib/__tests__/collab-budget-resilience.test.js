@@ -20,7 +20,9 @@ vi.mock('@hocuspocus/provider', () => ({
   },
 }));
 
-const { createCollabSession, applyBlocksToYDoc, readUnlessOverBudget } = await import('../collab.js');
+const {
+  createCollabSession, applyBlocksToYDoc, readUnlessOverBudget, yBlocksToArray,
+} = await import('../collab.js');
 const { MAX_TEXT_RUNS } = await import('../ytext-delta.js');
 
 function overBudgetText() {
@@ -103,6 +105,33 @@ describe('collab session with an over-budget block', () => {
 
     // Only the budget error is absorbed.
     expect(() => readUnlessOverBudget(() => { throw new Error('other'); })).toThrow('other');
+    warn.mockRestore();
+  });
+
+  it('rereads blocks past an over-budget one, keeping its last known copy', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const ydoc = new Y.Doc();
+    const yOrder = ydoc.getArray('order');
+    const yStore = ydoc.getMap('store');
+    applyBlocksToYDoc(ydoc, yOrder, yStore, [
+      { id: 'a', type: 'txt', html: 'one' },
+      { id: 'big', type: 'txt', level: 2, html: 'x' },
+      { id: 'gone', type: 'txt', html: 'y' },
+    ]);
+    yStore.get('big').set('html', overBudgetText());
+    yStore.get('gone').set('html', overBudgetText());
+    ydoc.transact(() => {
+      yStore.get('a').set('type', 'note');
+      yStore.get('big').set('type', 'note');
+      yStore.get('big').delete('level');
+    });
+    expect(() => yBlocksToArray(yOrder, yStore)).toThrow();
+
+    const prev = { big: { id: 'big', type: 'txt', level: 2, html: 'last known' } };
+    const out = yBlocksToArray(yOrder, yStore, (id) => prev[id]);
+    expect(out.map((b) => b.id)).toEqual(['a', 'big']);
+    expect(out[0]).toMatchObject({ type: 'note', html: 'one' });
+    expect(out[1]).toEqual({ id: 'big', type: 'note', html: 'last known' });
     warn.mockRestore();
   });
 });
