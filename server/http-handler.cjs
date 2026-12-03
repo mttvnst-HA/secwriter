@@ -25,6 +25,12 @@ const { authorize, checkPrincipal, roleOf, ACTION, GRANTABLE_ROLES,
 // reference/UFGS_M files nest at most 17 deep.
 const MAX_SEC_NESTING_DEPTH = 64;
 
+// Most DOM nodes (elements, attributes, text runs, comments, CDATA) an
+// uploaded .SEC may produce. The largest reference/UFGS_M file yields about
+// 38,000; at a few hundred bytes per linkedom node this caps the DOM near
+// 100 MB, where an 8 MB flood of entities or empty elements would reach GBs.
+const MAX_SEC_DOM_NODES = 200000;
+
 // GET /rooms lists peer-written meta. Only bounded strings are emitted: a
 // shared type would be stringified (unbounded toDelta) by displayName and the
 // JSON response. The cap matches the 16 KB JSON body that sets sectionTitle.
@@ -34,23 +40,43 @@ function listingMetaString(v) {
 }
 
 /**
- * Reject an upload whose elements nest deeper than MAX_SEC_NESTING_DEPTH
- * before it reaches the DOM. linkedom builds its tree with htmlparser2, whose
- * open-element stack costs O(depth) per tag, so a deep chain is quadratic
- * before parseSEC runs; parseSEC's recursive walkers also need the bound.
- * This pass uses the same tokenizer and options as linkedom's XML parse, so
- * its depth is the depth of the tree linkedom would build, and it aborts
- * as soon as the limit is crossed, keeping the stack (and the cost) bounded.
+ * Reject an upload whose elements nest deeper than MAX_SEC_NESTING_DEPTH, or
+ * whose DOM would hold more than MAX_SEC_DOM_NODES nodes, before it reaches
+ * the DOM. linkedom builds its tree with htmlparser2, whose open-element
+ * stack costs O(depth) per tag, so a deep chain is quadratic before parseSEC
+ * runs; parseSEC's recursive walkers also need the bound. linkedom also makes
+ * one node per element, attribute, comment and text callback (every decoded
+ * entity is its own Text node), so a flat flood of `&amp;` or `<x/>` costs
+ * one node per few bytes. This pass uses the same tokenizer and options as
+ * linkedom's XML parse, so its counts match the tree linkedom would build,
+ * and it aborts as soon as a limit is crossed, keeping the stack, the cost
+ * and the memory bounded. parseSEC rewrites each bare `&` to `&amp;` before
+ * its parse, and each such entity adds at most two text nodes (itself and
+ * the split-off rest of its text run), so every `&` is charged two nodes up
+ * front; that bounds the rewritten tree without building the rewritten string.
  */
-function assertSecNestingDepth(xml) {
+function assertSecParseLimits(xml) {
   let depth = 0;
+  let nodes = 0;
+  const count = (n = 1) => {
+    if ((nodes += n) > MAX_SEC_DOM_NODES) {
+      throw new Error(`document has more than ${MAX_SEC_DOM_NODES} nodes`);
+    }
+  };
+  for (let i = xml.indexOf('&'); i !== -1; i = xml.indexOf('&', i + 1)) count(2);
   const tokenizer = new XmlTokenParser({
     onopentag() {
+      count();
       if (++depth > MAX_SEC_NESTING_DEPTH) {
         throw new Error(`elements nested more than ${MAX_SEC_NESTING_DEPTH} levels deep`);
       }
     },
     onclosetag() { depth--; },
+    onattribute() { count(); },
+    ontext() { count(); },
+    oncomment() { count(); },
+    oncdatastart() { count(); },
+    onprocessinginstruction() { count(); },
   }, { lowerCaseAttributeNames: false, decodeEntities: true, xmlMode: true });
   tokenizer.write(xml);
   tokenizer.end();
@@ -356,10 +382,10 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
 
           const { parseSEC } = await import('../src/lib/sec-parser.js');
           // A file the parser rejects (malformed XML, DOCTYPE, over-deep
-          // nesting) is a client error, not a server failure.
+          // nesting, too many nodes) is a client error, not a server failure.
           let blocks;
           try {
-            assertSecNestingDepth(secContent);
+            assertSecParseLimits(secContent);
             blocks = parseSEC(secContent);
           } catch (err) {
             res.writeHead(400, { 'Content-Type': 'text/plain' });
