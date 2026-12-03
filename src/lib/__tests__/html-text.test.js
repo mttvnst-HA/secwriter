@@ -22,6 +22,16 @@ describe('stripTags', () => {
   it('supports a replacement string to avoid fusing adjacent words', () => {
     expect(stripTags('a</span> <span>b', ' ')).toBe('a   b');
   });
+
+  it('keeps unterminated "<" text and stays linear on a long "<" run', () => {
+    expect(stripTags('<b>x</b> a < b')).toBe('x a < b');
+    expect(stripTags('a<b>c<d', ' ')).toBe('a c<d');
+    // Pre-fix /<[^>]*>/ was quadratic here (several seconds at this size).
+    const run = '<'.repeat(200000);
+    const t = Date.now();
+    expect(stripTags('<i>x</i>' + run)).toBe('x' + run);
+    expect(Date.now() - t).toBeLessThan(1000);
+  });
 });
 
 describe('decodeEntities', () => {
