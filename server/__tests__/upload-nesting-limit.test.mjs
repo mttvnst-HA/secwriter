@@ -106,3 +106,17 @@ describe('upload nesting limit', () => {
     assert.equal(res.status, 400, res.body);
   });
 });
+
+describe('pre-parse guards use linkedom\'s htmlparser2', () => {
+  it('server/ and linkedom resolve the same htmlparser2 copy', () => {
+    // The guards in http-handler.cjs and room-serializer.cjs count depth with
+    // the same tokenizer linkedom builds its tree with. A second copy (e.g. a
+    // major bump linkedom has not adopted) can tokenize comments or processing
+    // instructions differently, so a deep tree passes the guard and reaches
+    // linkedom's quadratic parse. Keep htmlparser2 on linkedom's major.
+    const fromServer = createRequire(new URL('../room-serializer.cjs', import.meta.url)).resolve('htmlparser2');
+    const fromLinkedom = createRequire(require.resolve('linkedom')).resolve('htmlparser2');
+    assert.equal(fromServer, fromLinkedom,
+      'htmlparser2 used by the server guards differs from the copy linkedom parses with');
+  });
+});
