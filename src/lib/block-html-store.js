@@ -102,10 +102,8 @@ export function getBlockHtml(yStore, blockId) {
   const yMap = yStore.get(blockId);
   if (!yMap) return '';
   const yHtml = yMap.get('html');
-  if (!yHtml) return '';
-  // Legacy bare-string slots (extreme corruption fallback). Still gracefully
-  // expose the string so the binder render path doesn't blank out.
-  if (typeof yHtml === 'string') return yHtml;
+  // Bare-string slots are never written by the app; a peer can plant one with
+  // arbitrary markup, so treat it (like any unreadable shape) as empty.
   if (!isReadableSlot(yHtml)) return '';
   return getCached(yHtml);
 }

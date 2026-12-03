@@ -292,6 +292,32 @@ describe('serializeRoom', () => {
   });
 });
 
+// A peer speaking the Yjs protocol directly can store a bare string in a
+// block's html slot. It must not reach serializeSEC verbatim (it used to hang
+// serializeTbl on an unterminated `<b `, freezing the whole server).
+describe('serializeRoom - peer-planted bare-string html slot', () => {
+  it('completes and drops the string instead of serializing it', async () => {
+    const Y = await import('yjs');
+    const ydoc = new Y.Doc();
+    const yOrder = ydoc.getArray('order');
+    const yStore = ydoc.getMap('store');
+    ydoc.transact(() => {
+      const b = new Y.Map();
+      b.set('id', 'p1');
+      b.set('type', 'tbl');
+      b.set('part', 1);
+      b.set('depth', 1);
+      b.set('html', '<b>PLANTED<b class="x');
+      yStore.set('p1', b);
+      yOrder.push(['p1']);
+    });
+    const { secBytes } = await serializeRoom(ydoc);
+    const secText = Buffer.from(secBytes).toString('latin1');
+    assert.ok(secText.includes('<TBL>'));
+    assert.ok(!secText.includes('PLANTED'), 'bare-string html must be treated as empty');
+  });
+});
+
 // Sub-PR 1d (#47, ADR-0006) — Q24/B3: yMapToBlock branches on
 // Y.XmlFragment so post-migration .SEC flushes don't silently coerce
 // String(yXmlFragment) into the export.
