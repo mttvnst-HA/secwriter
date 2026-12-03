@@ -21,6 +21,7 @@ let _readComments = null;
 let _withRenderBudget = null;
 let _chargeRenderBudget = null;
 let _withSgmlParseGuard = null;
+let _maxTableColumns = null;
 
 // Rendered-html budget for one store (chars). The largest UFGS block renders
 // to ~22K chars and the largest section to ~0.5M; over a cap the store fails
@@ -99,11 +100,34 @@ function createSgmlParseGuard() {
   };
 }
 
+// Upper bound on the markup serializeTable writes for one <COL> line, one
+// <ROW>...</ROW> pair or one <CEL> (cell text is charged separately).
+const TABLE_ITEM_CHARS = 128;
+
+// serializeTable writes a <COL> per declared column (up to MAX_TABLE_COLUMNS)
+// and a <CEL> per cell even when the table holds no text, so a few bytes of
+// peer state become kilobytes of .SEC. Charge that markup to the render
+// budget before serializeSEC runs, in one charge so the slot cap holds per
+// table. The column count mirrors serializeTable.
+function chargeTableMarkup(table) {
+  const rows = Array.isArray(table?.rows) ? table.rows : [];
+  if (rows.length === 0) return; // serializeTable writes nothing
+  const count = (v) => (Number.isInteger(v) && v > 0 ? v : 0);
+  const first = Array.isArray(rows[0]) ? rows[0] : [];
+  let items = 2 + Math.min(
+    count(table.columns) || first.reduce((sum, c) => sum + (count(c?.colspan) || 1), 0),
+    _maxTableColumns,
+  );
+  for (const row of rows) items += 1 + (Array.isArray(row) ? row.length : 0);
+  _chargeRenderBudget(items * TABLE_ITEM_CHARS);
+}
+
 // Table cell text and ref org/rid/rtl can be raw peer strings (legacy JSON
 // `table`/`ref` slots, bare-string ref fields) that no renderer charged or
-// shaped. Charge them to the render budget before serializeSEC sees them;
-// the parse guard bounds their nesting and DOM size.
+// shaped. Charge them (and the table markup) to the render budget before
+// serializeSEC sees them; the parse guard bounds their nesting and DOM size.
 function boundTableRefStrings(block) {
+  if (block.type === 'table') chargeTableMarkup(block.table);
   const check = (s) => {
     if (typeof s !== 'string' || !s) return;
     _chargeRenderBudget(s.length);
@@ -124,12 +148,14 @@ function boundTableRefStrings(block) {
 
 async function loadModules() {
   if (_serializeSEC) return;
-  const [serMod, encMod, collabMod, deltaMod] = await Promise.all([
+  const [serMod, encMod, collabMod, deltaMod, limitsMod] = await Promise.all([
     import('../src/lib/sec-serializer.js'),
     import('../src/lib/encoding.js'),
     import('../src/lib/collab.js'),
     import('../src/lib/ytext-delta.js'),
+    import('../src/lib/table-limits.js'),
   ]);
+  _maxTableColumns = limitsMod.MAX_TABLE_COLUMNS;
   _withRenderBudget = deltaMod.withRenderBudget;
   _chargeRenderBudget = deltaMod.chargeRenderBudget;
   _serializeSEC = serMod.serializeSEC;

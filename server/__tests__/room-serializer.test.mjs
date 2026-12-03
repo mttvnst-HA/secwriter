@@ -713,23 +713,13 @@ describe('serializeRoom - raw table/ref strings are bounded before parsing', () 
     ref.set('entries', new Y.Array());
   };
 
-  it('fails fast on deeply nested markup in each raw slot', async () => {
+  it('fails fast on deeply nested markup or DOM floods in each raw slot', async () => {
     const deep = '<span>'.repeat(300_000) + 'x'; // 1.8 MB, under the slot budget
     for (const setSlot of [legacyTable(deep), legacyRef(deep), bareStringRef(deep)]) {
       const t0 = Date.now();
       await assert.rejects(serializeRoom(build(setSlot)), /nested more than 64 levels/);
       assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
     }
-  });
-
-  it('charges raw strings to the render budget', async () => {
-    const big = 'a'.repeat(2 * 1024 * 1024 + 1);
-    for (const setSlot of [legacyTable(big), legacyRef(big), bareStringRef(big)]) {
-      await assert.rejects(serializeRoom(build(setSlot)), /exceeds budget/);
-    }
-  });
-
-  it('fails fast on flat floods that would build a large DOM', async () => {
     // Just under the 2 MB slot budget each: bare `&` (rewritten to `&amp;`),
     // character references and empty elements, in every raw slot and as
     // rendered block html (text of `&` renders to `&amp;` entities).
@@ -757,21 +747,24 @@ describe('serializeRoom - raw table/ref strings are bounded before parsing', () 
     }));
   });
 
-  it('still stores the largest reference section', async () => {
+  it('charges raw strings to the render budget', async () => {
+    const big = 'a'.repeat(2 * 1024 * 1024 + 1);
+    for (const setSlot of [legacyTable(big), legacyRef(big), bareStringRef(big)]) {
+      await assert.rejects(serializeRoom(build(setSlot)), /exceeds budget/);
+    }
+  });
+
+  it('still exports shallow legacy table and ref strings', async () => {
+    // The largest reference section on the store path (~48,000 DOM nodes).
     const { readFileSync } = await import('node:fs');
     const { parseSEC } = await import('../../src/lib/sec-parser.js');
     const { decodeWindows1252 } = await import('../../src/lib/encoding.js');
     const { migrateRoom } = require_('../migrate-pm-substrate.cjs');
-    // Builds the most DOM nodes on the store path (~48,000) of reference/UFGS_M.
     const file = new URL('../../reference/UFGS_M/23 52 33.02 20.SEC', import.meta.url);
     const ydoc = new Y.Doc();
     seedRoomFromBlocks(ydoc, parseSEC(decodeWindows1252(readFileSync(file))));
     migrateRoom(ydoc);
-    const { secBytes } = await serializeRoom(ydoc);
-    assert.ok(secBytes.length > 100_000);
-  });
-
-  it('still exports shallow legacy table and ref strings', async () => {
+    assert.ok((await serializeRoom(ydoc)).secBytes.length > 100_000);
     const mark = '<span class="mark-rid">ASTM C33</span>';
     const t = Buffer.from((await serializeRoom(build(legacyTable(mark)))).secBytes).toString('latin1');
     assert.ok(t.includes('<RID>ASTM C33</RID>'));
@@ -781,5 +774,50 @@ describe('serializeRoom - raw table/ref strings are bounded before parsing', () 
     assert.ok(l.includes('line199'));
     const r = Buffer.from((await serializeRoom(build(legacyRef('ASTM D2487')))).secBytes).toString('latin1');
     assert.ok(r.includes('<RID>ASTM D2487</RID>'));
+  });
+
+  it('charges empty-table markup so wide empty tables cannot amplify the store', async () => {
+    // Peer path: legacy JSON tables declaring the column cap with one empty row.
+    const ydoc = new Y.Doc();
+    ydoc.transact(() => {
+      const ids = [];
+      for (let i = 0; i < 5_000; i++) {
+        const b = new Y.Map();
+        ydoc.getMap('store').set(`t${i}`, b);
+        b.set('id', `t${i}`); b.set('type', 'table'); b.set('part', 1); b.set('depth', 0);
+        b.set('table', '{"columns":256,"rows":[[]]}');
+        ids.push(`t${i}`);
+      }
+      ydoc.getArray('order').push(ids);
+    });
+    // Upload path: many minimal TAB elements with a large COLUMNCOUNT.
+    const { parseSEC } = await import('../../src/lib/sec-parser.js');
+    const tab = '<TAB><WBK><TDA COLUMNCOUNT="256"><ROW></ROW></TDA></WBK></TAB>';
+    const uploaded = new Y.Doc();
+    seedRoomFromBlocks(uploaded, parseSEC(
+      `<SEC><PRT><TTL>PART 1 GENERAL</TTL><SPT><TTL>T</TTL>${tab.repeat(5_000)}</SPT></PRT></SEC>`,
+    ));
+    for (const doc of [ydoc, uploaded]) {
+      assert.ok(Y.encodeStateAsUpdate(doc).byteLength < 8 * 1024 * 1024);
+      const t0 = Date.now();
+      await assert.rejects(serializeRoom(doc), /exceeds budget/);
+      assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
+    }
+  });
+
+  it('still round-trips the widest reference table (18 columns)', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { parseSEC } = await import('../../src/lib/sec-parser.js');
+    const src = new TextDecoder('windows-1252').decode(
+      readFileSync(new URL('../../reference/UFGS_M/40 05 13.SEC', import.meta.url)),
+    );
+    const ydoc = new Y.Doc();
+    seedRoomFromBlocks(ydoc, parseSEC(src));
+    const out = Buffer.from((await serializeRoom(ydoc)).secBytes).toString('latin1');
+    const wide = (s) => s.match(/<TDA COLUMNCOUNT="18"[\s\S]*?<\/TDA>/)?.[0] ?? '';
+    const cells = (s) => (s.match(/<CEL[ >\/]/g) || []).length;
+    assert.ok(wide(src));
+    assert.equal(wide(out).match(/<COL /g)?.length, 18);
+    assert.equal(cells(wide(out)), cells(wide(src)));
   });
 });
