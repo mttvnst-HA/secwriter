@@ -159,6 +159,10 @@ export function generateRoomId() {
 // Y block:      Y.Map where html is a Y.Text and all other scalars are plain
 
 const SCALAR_KEYS = ['id', 'type', 'part', 'depth', 'section', 'level', 'revision'];
+// Valid [min, max] for the integer scalars a peer can set: depth 0..6
+// (blocks.js promote/demote), OLI level 1..4 (UFS Figure A-1), part a small
+// PART number (0 before the first PRT).
+const INT_SCALAR_RANGES = { part: [0, 99], depth: [0, 6], level: [1, 4] };
 // Table/REF blocks now use nested CRDT structures (ytable-crdt.js / yref-crdt.js)
 // instead of the former JSON_KEYS JSON-stringify approach.
 
@@ -333,7 +337,12 @@ function yMapToBlock(yMap) {
   const block = {};
   for (const k of SCALAR_KEYS) {
     const v = yMap.get(k);
-    if (isSafeScalar(v)) block[k] = v;
+    if (k in INT_SCALAR_RANGES) {
+      // Structural numbers drive loops downstream (e.g. one </SPT> per depth
+      // unit), so keep only integers, clamped to their valid range.
+      const [min, max] = INT_SCALAR_RANGES[k];
+      if (Number.isInteger(v)) block[k] = Math.min(Math.max(v, min), max);
+    } else if (isSafeScalar(v)) block[k] = v;
   }
   const yHtml = yMap.get('html');
   // Sub-PR 1d (#47, ADR-0006): the html slot can be either Y.XmlFragment
@@ -350,11 +359,11 @@ function yMapToBlock(yMap) {
   // keystroke by handleAfterTx for ySyncPluginKey-origin transactions; the
   // cache makes every UNCHANGED block a hit, so a single keystroke re-derives
   // only the one mutated slot instead of all N (was 18.8 ms at 1200 blocks).
-  if (isReadableSlot(yHtml)) {
-    block.html = getCachedHtml(yHtml);
-  } else {
-    block.html = (typeof yHtml === 'string') ? yHtml : '';
-  }
+  // Any other slot shape (including a bare string written by a peer speaking
+  // the Yjs protocol directly) is treated as empty: block html must only come
+  // from our own fragment/text converters, never be forwarded verbatim to the
+  // serializer or the renderers.
+  block.html = isReadableSlot(yHtml) ? getCachedHtml(yHtml) : '';
   // Table: nested CRDT or legacy JSON string
   const rawTable = yMap.get('table');
   if (rawTable) {
@@ -406,20 +415,26 @@ function finiteNumber(v) {
 
 /**
  * Snapshot a Y.Map<string, scalar> as a plain object. Only bounded scalars are
- * kept; `mta` is the one object value (NAME -> CONTENT strings).
+ * kept; `mta` is the one object value (NAME -> CONTENT strings). A key whose
+ * value fails the check is reported as `undefined`, not omitted, so the
+ * client's `{ ...prev, ...remote }` merge clears its stale value (matching
+ * what the server exports) and the next publishMeta deletes the bad value.
  */
 export function readYMeta(yMeta) {
   const out = {};
   yMeta.forEach((value, key) => {
     if (key === 'mta') {
-      if (!value || Object.getPrototypeOf(value) !== Object.prototype) return;
+      if (!value || Object.getPrototypeOf(value) !== Object.prototype) {
+        out[key] = undefined;
+        return;
+      }
       const mta = {};
       for (const [name, content] of Object.entries(value)) {
         if (isBoundedString(name) && isBoundedString(content)) mta[name] = content;
       }
       out[key] = mta;
-    } else if (isSafeScalar(value)) {
-      out[key] = value;
+    } else {
+      out[key] = isSafeScalar(value) ? value : undefined;
     }
   });
   return out;
@@ -793,7 +808,10 @@ export function yBlocksToArray(yOrder, yStore, fallbackFor) {
     if (typeof id !== 'string' || seen.has(id)) continue;
     seen.add(id);
     const ymap = yStore.get(id);
-    if (!ymap) continue;
+    // Peers choose the slot's type. Read only a Y.Map (the one Yjs type with
+    // get() and no toArray(); duck-typed for the server's CJS yjs): a string
+    // or other value made yMapToBlock throw and failed the whole room.
+    if (!ymap || typeof ymap.get !== 'function' || typeof ymap.toArray === 'function') continue;
     if (!fallbackFor) {
       out.push(yMapToBlock(ymap));
       continue;

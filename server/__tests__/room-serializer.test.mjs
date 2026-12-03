@@ -292,6 +292,84 @@ describe('serializeRoom', () => {
   });
 });
 
+// A peer speaking the Yjs protocol directly can store a bare string in a
+// block's html slot. It must not reach serializeSEC verbatim (it used to hang
+// serializeTbl on an unterminated `<b `, freezing the whole server).
+describe('serializeRoom - peer-planted bare-string html slot', () => {
+  it('completes and drops the string instead of serializing it', async () => {
+    const Y = await import('yjs');
+    const ydoc = new Y.Doc();
+    const yOrder = ydoc.getArray('order');
+    const yStore = ydoc.getMap('store');
+    ydoc.transact(() => {
+      const b = new Y.Map();
+      b.set('id', 'p1');
+      b.set('type', 'tbl');
+      b.set('part', 1);
+      b.set('depth', 1);
+      b.set('html', '<b>PLANTED<b class="x');
+      yStore.set('p1', b);
+      yOrder.push(['p1']);
+    });
+    const { secBytes } = await serializeRoom(ydoc);
+    const secText = Buffer.from(secBytes).toString('latin1');
+    assert.ok(secText.includes('<TBL>'));
+    assert.ok(!secText.includes('PLANTED'), 'bare-string html must be treated as empty');
+  });
+});
+
+// A peer can set a block's depth to any finite number. serializeSEC emits one
+// </SPT> per depth unit, so 1e300 never finished and 1e8 exhausted the heap.
+describe('serializeRoom - peer-planted out-of-range block scalars', () => {
+  const EXTREMES = [1e300, -1e300, 1e8, -1e8, 2.5, -3, '1e300', true, null];
+
+  it('clamps or drops part/depth/level before they reach serializeSEC', async () => {
+    const Y = await import('yjs');
+    const { yBlocksToArray } = await import('../../src/lib/collab.js');
+    const ydoc = new Y.Doc();
+    const yOrder = ydoc.getArray('order');
+    const yStore = ydoc.getMap('store');
+    ydoc.transact(() => {
+      EXTREMES.forEach((v, i) => {
+        const b = new Y.Map();
+        b.set('id', `x${i}`);
+        b.set('type', i % 2 ? 'oli' : 'title');
+        b.set('part', v);
+        b.set('depth', v);
+        b.set('level', v);
+        b.set('html', new Y.Text());
+        yStore.set(`x${i}`, b);
+        yOrder.push([`x${i}`]);
+      });
+    });
+    for (const b of yBlocksToArray(yOrder, yStore)) {
+      for (const [k, [min, max]] of [['part', [0, 99]], ['depth', [0, 6]], ['level', [1, 4]]]) {
+        if (b[k] === undefined) continue;
+        assert.ok(Number.isInteger(b[k]) && b[k] >= min && b[k] <= max, `${k}=${b[k]}`);
+      }
+    }
+    const start = Date.now();
+    const { secBytes } = await serializeRoom(ydoc);
+    assert.ok(Date.now() - start < 3000);
+    const spt = Buffer.from(secBytes).toString('latin1').match(/<\/?SPT>/g) || [];
+    assert.ok(spt.length <= 2 * 6 * EXTREMES.length, `${spt.length} SPT lines`);
+  });
+
+  it('serializeSEC bounds SPT output for any depth (browser export path)', async () => {
+    const { serializeSEC } = await import('../../src/lib/sec-serializer.js');
+    for (const depth of [...EXTREMES, Infinity, -Infinity, NaN, undefined, 'x']) {
+      const xml = serializeSEC([
+        { id: 't', type: 'title', part: 1, depth, html: 'T' },
+        { id: 'c', type: 'txt', part: 1, depth: -1e300, html: 'C' },
+        { id: 't2', type: 'title', part: 1, depth, html: 'T2' },
+      ], { sectionNumber: '01 00 00', sectionTitle: 'X' });
+      const opens = (xml.match(/<SPT>/g) || []).length;
+      const closes = (xml.match(/<\/SPT>/g) || []).length;
+      assert.ok(opens <= 2 && closes <= 2 * 6, `depth=${String(depth)}: ${opens}/${closes}`);
+    }
+  });
+});
+
 // Sub-PR 1d (#47, ADR-0006) — Q24/B3: yMapToBlock branches on
 // Y.XmlFragment so post-migration .SEC flushes don't silently coerce
 // String(yXmlFragment) into the export.
@@ -570,5 +648,35 @@ describe('serializeRoom - REF block from a server (CJS yjs) document', () => {
     assert.ok(secText.includes('<RID>ASTM D2487</RID>'));
     assert.ok(secText.includes('<RTL>Classification of Soils</RTL>'));
     assert.equal(secText.match(/<RID>/g).length, 2);
+  });
+});
+
+describe('serializeRoom - store slots that are not a Y.Map', () => {
+  it('skips the bad slots and still exports the valid blocks', async () => {
+    const Y = require_('yjs');
+    const ydoc = new Y.Doc();
+    ydoc.transact(() => {
+      const store = ydoc.getMap('store');
+      const b = new Y.Map();
+      store.set('b1', b);
+      b.set('id', 'b1');
+      b.set('type', 'txt');
+      b.set('part', 1);
+      b.set('depth', 0);
+      const html = new Y.Text();
+      b.set('html', html);
+      html.insert(0, 'Valid block text.');
+      // A peer chooses each slot's type; none of these is a block map.
+      store.set('s1', 'x');
+      store.set('s2', 42);
+      store.set('s3', new Y.Array());
+      store.set('s4', new Y.Text('t'));
+      store.set('s5', new Y.XmlFragment());
+      store.set('s6', { id: 's6', type: 'txt' });
+      ydoc.getArray('order').push(['s1', 's2', 'b1', 's3', 's4', 's5', 's6']);
+    });
+
+    const { secBytes } = await serializeRoom(ydoc);
+    assert.ok(Buffer.from(secBytes).toString('latin1').includes('Valid block text.'));
   });
 });

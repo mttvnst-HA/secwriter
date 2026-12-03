@@ -428,6 +428,30 @@ describe('serializeSEC', () => {
     expect(xml).toContain('<TBL>');
   });
 
+  it('terminates on malformed tbl bold markup (unterminated / unbalanced / empty)', () => {
+    // Pre-fix, an attribute-bearing `<b ` with no later `>` reset the scan
+    // index to 0 and serializeTbl looped forever, hanging the collab server.
+    const inputs = [
+      '<b>x<b class="a',
+      '<b><b ',
+      '<b>' + '<b '.repeat(2000),
+      '<b><b><b>unbalanced',
+      '<b>a</b></b></b>',
+      '<b>',
+      '',
+    ];
+    for (const html of inputs) {
+      const xml = serializeSEC([{ id: '1', type: 'tbl', part: 1, depth: 1, html }], META);
+      expect(xml).toContain('<TBL>');
+      expect(xml).toContain('</TBL>');
+    }
+    // Well-formed attribute-bearing nested bold still finds the outer close.
+    const ok = serializeSEC([{ id: '1', type: 'tbl', part: 1, depth: 1,
+      html: '<b>A<b class="x">B</b></b>\nbody' }], META);
+    expect(ok).toContain('<THD>');
+    expect(ok).toContain('body');
+  });
+
   it('serializes tbl blocks with revision wrapper', () => {
     const blocks = [
       { id: '1', type: 'tbl', part: 1, depth: 1, html: 'Edited line', revision: 'add' },
@@ -436,6 +460,15 @@ describe('serializeSEC', () => {
     expect(xml).toContain('<ADD>');
     expect(xml).toContain('<TBL>');
     expect(xml).toContain('</ADD>');
+  });
+
+  it('keeps tbl body text when THD holds characters toLowerCase lengthens', () => {
+    // U+0130 lowercases to two code units; indices from a fully lowercased
+    // copy used to land past the real `</b>` and drop the body text.
+    const xml = serializeSEC([{ id: '1', type: 'tbl', part: 1, depth: 1,
+      html: '<B>İİİİ</B>tail' }], META);
+    expect(xml).toContain('<THD>İİİİ</THD>');
+    expect(xml).toContain('tail');
   });
 
   // ─── ATT inline mark ──────────────────────────────────────────

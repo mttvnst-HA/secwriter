@@ -97,16 +97,16 @@ describe('getBlockHtml — Y.XmlFragment (1d default substrate)', () => {
     expect(getBlockHtml(yStore, 'bad-html')).toBe('');
   });
 
-  it('exposes a bare-string html slot as-is (extreme corruption fallback)', () => {
-    // setBlockHtml refuses to write into a string slot; getBlockHtml just
-    // surfaces it so rendering doesn't blank out.
+  it('treats a bare-string html slot as empty (peer-planted markup is not surfaced)', () => {
+    // The app never writes a string slot; a peer could plant arbitrary
+    // markup there, so it must not reach the renderers.
     const { ydoc, yStore } = makeDoc();
     ydoc.transact(() => {
       const yMap = new Y.Map();
-      yMap.set('html', 'plain string somehow');
+      yMap.set('html', '<img src=x onerror=alert(1)>');
       yStore.set('bare', yMap);
     });
-    expect(getBlockHtml(yStore, 'bare')).toBe('plain string somehow');
+    expect(getBlockHtml(yStore, 'bare')).toBe('');
   });
 
   it('does not re-derive html until the underlying Y.XmlFragment mutates', () => {

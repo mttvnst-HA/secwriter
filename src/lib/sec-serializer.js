@@ -120,6 +120,13 @@ function htmlToSgml(html) {
 // numbers are written into attributes.
 const toCount = (v) => (Number.isInteger(v) && v > 0 ? v : 0);
 
+// Block depth also comes from collaborators and files, and each unit of it
+// emits one </SPT>. Clamp it to the editor's 0..6 range (blocks.js) so the
+// SPT loops stay bounded. NaN (e.g. a missing depth) passes through, which
+// keeps the old "compare false, change nothing" behaviour.
+const MAX_SPT_DEPTH = 6;
+const sptDepth = (v) => Math.min(Math.max(Math.trunc(Number(v)), 0), MAX_SPT_DEPTH);
+
 /**
  * Serialize a table block back to SEC TAB XML.
  */
@@ -225,14 +232,20 @@ function serializeTbl(block) {
     let depth = 0;
     let i = 0;
     let endIdx = -1;
-    const lowerHtml = html.toLowerCase();
+    // ASCII-only lowercase: toLowerCase() can lengthen the string (e.g. U+0130
+    // becomes two code units), which would misalign indices used on `html`.
+    const lowerHtml = html.replace(/[A-Z]+/g, s => s.toLowerCase());
     while (i < html.length) {
       if (lowerHtml.startsWith('<b>', i)) {
         depth++;
         i += 3;
       } else if (lowerHtml.startsWith('<b ', i)) {
+        // An unterminated `<b ` (no later `>`) used to reset i to 0 via
+        // indexOf(-1) + 1 and loop forever. Stop scanning instead.
+        const gt = html.indexOf('>', i);
+        if (gt < 0) break;
         depth++;
-        i = html.indexOf('>', i) + 1;
+        i = gt + 1;
       } else if (lowerHtml.startsWith('</b>', i)) {
         depth--;
         if (depth === 0) {
@@ -445,7 +458,8 @@ export function serializeSEC(blocks, metadata = {}) {
 
     // Helper: adjust SPT depth for content blocks
     function adjustDepthForContent(block) {
-      while (openSptDepth > block.depth) {
+      const depth = sptDepth(block.depth);
+      while (openSptDepth > depth) {
         lines.push('</SPT>');
         openSptDepth--;
       }
@@ -459,7 +473,7 @@ export function serializeSEC(blocks, metadata = {}) {
       if (block.type === 'title') {
         closeNoteGroup();
 
-        const targetDepth = block.depth;
+        const targetDepth = sptDepth(block.depth);
 
         // Close SPTs to reach the right depth
         while (openSptDepth > targetDepth) {
