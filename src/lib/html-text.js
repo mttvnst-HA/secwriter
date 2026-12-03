@@ -40,13 +40,16 @@ const ENTITY_CHARS = {
  */
 export function stripTags(html, replacement = '') {
   if (!html) return '';
+  // No tag can start after the last '>', so keep that tail out of the regex:
+  // scanning a long run of '<' with no '>' after it is quadratic.
+  const end = html.lastIndexOf('>') + 1;
   let prev;
-  let result = html;
+  let result = html.slice(0, end);
   do {
     prev = result;
     result = result.replace(/<[^>]*>/g, replacement);
   } while (result !== prev);
-  return result;
+  return result + html.slice(end);
 }
 
 /**

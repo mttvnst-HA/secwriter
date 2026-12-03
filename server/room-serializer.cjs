@@ -27,15 +27,16 @@ let _chargeRenderBudget = null;
 const MAX_RENDER_SLOT_CHARS = 2 * 1024 * 1024;
 const MAX_RENDER_ROOM_CHARS = 32 * 1024 * 1024;
 
-// Deepest element nesting an uploaded .SEC (or a markup string the store
-// parses) may have. The 689 reference/UFGS_M files nest at most 17 deep.
+// Deepest element nesting a markup string the store parses may have (the
+// same limit http-handler applies to uploads). The 689 reference/UFGS_M files
+// nest at most 17 deep.
 const MAX_SEC_NESTING_DEPTH = 64;
 
 /**
  * Reject markup whose elements nest deeper than MAX_SEC_NESTING_DEPTH
  * before it reaches the DOM. linkedom builds its tree with htmlparser2, whose
  * open-element stack costs O(depth) per tag, so a deep chain is quadratic
- * before parseSEC / htmlToSgml run; their recursive walkers also need the bound.
+ * before htmlToSgml runs; its recursive walker also needs the bound.
  * This pass uses the same tokenizer and options as linkedom's XML parse, so
  * its depth is the depth of the tree linkedom would build, and it aborts
  * as soon as the limit is crossed, keeping the stack (and the cost) bounded.
@@ -315,4 +316,4 @@ function seedRoomFromBlocks(ydoc, blocks) {
   }, 'seed');
 }
 
-module.exports = { serializeRoom, seedRoomFromBlocks, serializeLintSidecar, assertSecNestingDepth };
+module.exports = { serializeRoom, seedRoomFromBlocks, serializeLintSidecar };

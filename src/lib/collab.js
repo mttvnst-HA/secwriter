@@ -159,6 +159,10 @@ export function generateRoomId() {
 // Y block:      Y.Map where html is a Y.Text and all other scalars are plain
 
 const SCALAR_KEYS = ['id', 'type', 'part', 'depth', 'section', 'level', 'revision'];
+// Valid [min, max] for the integer scalars a peer can set: depth 0..6
+// (blocks.js promote/demote), OLI level 1..4 (UFS Figure A-1), part a small
+// PART number (0 before the first PRT).
+const INT_SCALAR_RANGES = { part: [0, 99], depth: [0, 6], level: [1, 4] };
 // Table/REF blocks now use nested CRDT structures (ytable-crdt.js / yref-crdt.js)
 // instead of the former JSON_KEYS JSON-stringify approach.
 
@@ -333,7 +337,12 @@ function yMapToBlock(yMap) {
   const block = {};
   for (const k of SCALAR_KEYS) {
     const v = yMap.get(k);
-    if (isSafeScalar(v)) block[k] = v;
+    if (k in INT_SCALAR_RANGES) {
+      // Structural numbers drive loops downstream (e.g. one </SPT> per depth
+      // unit), so keep only integers, clamped to their valid range.
+      const [min, max] = INT_SCALAR_RANGES[k];
+      if (Number.isInteger(v)) block[k] = Math.min(Math.max(v, min), max);
+    } else if (isSafeScalar(v)) block[k] = v;
   }
   const yHtml = yMap.get('html');
   // Sub-PR 1d (#47, ADR-0006): the html slot can be either Y.XmlFragment
