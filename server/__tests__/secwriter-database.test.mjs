@@ -106,6 +106,8 @@ test('store refuses an over-8MB doc and does NOT call writeRoom', async () => {
   assert.equal(wrote, false);
   // A refused store must report failure so the upload route returns a 5xx (#249).
   assert.equal(ok, false);
+  // The refusal is counted, so /health surfaces the room.
+  assert.equal(roomHealth.get('tenantA/big').persistFailures, 1);
 });
 
 test('store records a persist failure for a text slot over the render budget', async () => {

@@ -247,6 +247,12 @@ describe('useCollabSession — DocSizeLimitError handling', () => {
     rerender(defaultParams({ pushToast, blocks: [{ id: 'n1', type: 'txt', html: 'small' }] }));
     expect(pushToast).toHaveBeenCalledTimes(2);
     expect(pushToast.mock.calls[1][0]).toMatchObject({ kind: 'success' });
+
+    // Server-side refusal (relay live-doc cap) surfaces as a sticky error toast.
+    act(() => { lastSession().params.onServerSizeLimit({ cap: 8 * 1024 * 1024 }); });
+    expect(pushToast).toHaveBeenCalledTimes(3);
+    expect(pushToast.mock.calls[2][0]).toMatchObject({ kind: 'error', ttl: 0, title: 'Document too large to sync' });
+    expect(pushToast.mock.calls[2][0].body).toContain('8 MB server limit');
   });
 });
 

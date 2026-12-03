@@ -1094,6 +1094,7 @@ export function createCollabSession({
   onPresenceChange,
   onStatusChange,
   onAuthScope,  // #239: (scope:'readonly'|'read-write') => void — provider auth scope
+  onServerSizeLimit,  // ({ cap:number }) => void: server refused an update over its live-doc cap
 }) {
   const ydoc = new Y.Doc();
   const yOrder = ydoc.getArray('order');
@@ -1275,6 +1276,13 @@ export function createCollabSession({
     onSynced: () => handleSync(true),
     onStatus: ({ status }) => handleStatus({ status }),
     onAuthenticationFailed: () => onStatusChange?.('incompatible', { reconnectIn: 0 }),
+    // The relay refuses an update that would take the room past its live-doc
+    // size cap, switches this connection to read-only and sends this notice.
+    onStateless: ({ payload }) => {
+      let msg;
+      try { msg = JSON.parse(payload); } catch { return; }
+      if (msg && msg.type === 'doc-size-limit') onServerSizeLimit?.({ cap: Number(msg.cap) || 0 });
+    },
     ...(wsPolyfill ? { WebSocketPolyfill: wsPolyfill } : {}),
   });
   const awareness = provider.awareness;
