@@ -32,6 +32,7 @@ SIM_AUTH_PROVIDER=jwt \
 SIM_AUTH_JWT_SECRET=your-secret-here \
 SIM_COLLAB_ORIGIN=https://collab.example.com \
 SIM_LOG_FORMAT=json \
+SIM_TRUSTED_PROXIES=127.0.0.1,::1 \
 node server/collab-server.cjs
 
 # 3. Start the reverse proxy
@@ -68,11 +69,13 @@ Set these before `npm run build`. Vite inlines them into the JS bundle.
 | `SIM_RATE_LIMIT_WS_PER_MIN` | `10` | `10` |
 | `SIM_RATE_LIMIT_HTTP_READ_PER_MIN` | `60` | `60` |
 | `SIM_RATE_LIMIT_HTTP_WRITE_PER_MIN` | `20` | `20` |
+| `SIM_TRUSTED_PROXIES` | `127.0.0.1,::1` | (empty) |
 | `SIM_ROOM_ARCHIVE_DAYS` | `30` | `30` |
 | `SIM_ROOM_DELETE_DAYS` | `90` | `90` |
 
 **Security notes:**
 - Keep `COLLAB_HOST=127.0.0.1`. Setting `0.0.0.0` exposes the server directly, bypassing TLS.
+- Rate limits are per client address. Behind a proxy the server only sees the proxy, so set `SIM_TRUSTED_PROXIES` to the proxy's address(es) (comma-separated IPs or CIDRs). For a request from a listed peer, the server keys on the right-most `X-Forwarded-For` entry that is not itself listed; from any other peer the header is ignored. The shipped nginx and Caddy configs overwrite `X-Forwarded-For` with the connecting client's address, so a client cannot inject its own value. Without `SIM_TRUSTED_PROXIES`, every user shares the proxy's single bucket. On a platform ingress (Render, Azure Container Apps), list the ingress address range instead; hops must be plain IP addresses (an `ip:port` hop falls back to the peer address). `/health` is not rate-limited.
 - Set `SIM_COLLAB_ORIGIN` to the exact origin (not `*`) to restrict CORS.
 - The Node.js server handles CORS headers. Do not add CORS headers in the proxy config — duplicate headers cause browser errors.
 

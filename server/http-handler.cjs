@@ -16,6 +16,7 @@ const { seedRoomFromBlocks } = require('./room-serializer.cjs');
 const { migrateRoom, exceedsMigrationLimits } = require('./migrate-pm-substrate.cjs');
 const { log } = require('./logger.cjs');
 const net = require('node:net');
+const { clientAddress } = require('./rate-limiter.cjs');
 const { Parser: XmlTokenParser } = require('htmlparser2');
 const { sanitize, PUBLIC_TENANT, buildCompositeDocName } = require('./storage-shared.cjs');
 // Browser origins allowed when SIM_COLLAB_ORIGIN is unset: the app's own local
@@ -131,7 +132,7 @@ function assertSecParseLimits(xml) {
  *   alone — same behavior those harnesses relied on before the seam existed.
  * @param {number} deps.maxDocBytes
  */
-function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactionally, revokeLiveSessions, withAclLock, maxDocBytes, authProvider, allowedOrigin = DEFAULT_ALLOWED_ORIGIN, allowedHosts = '', getActiveUsers, rateLimiter, roomHealth }) {
+function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactionally, revokeLiveSessions, withAclLock, maxDocBytes, authProvider, allowedOrigin = DEFAULT_ALLOWED_ORIGIN, allowedHosts = '', getActiveUsers, rateLimiter, trustedProxies = null, roomHealth }) {
   // Parse rate limit config once at handler creation, not per-request
   const HTTP_READ_RATE = Number(process.env.SIM_RATE_LIMIT_HTTP_READ_PER_MIN || 60);
   const HTTP_WRITE_RATE = Number(process.env.SIM_RATE_LIMIT_HTTP_WRITE_PER_MIN || 20);
@@ -308,22 +309,6 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
     }
     if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
-    if (rateLimiter) {
-      const ip = req.socket?.remoteAddress || 'unknown';
-      const isWrite = req.method === 'POST' || req.method === 'PATCH' || req.method === 'DELETE';
-      const bucket = isWrite ? 'http-write' : 'http-read';
-      const limit = isWrite ? HTTP_WRITE_RATE : HTTP_READ_RATE;
-      const check = rateLimiter.checkLimit(ip, bucket, limit);
-      if (!check.allowed) {
-        res.writeHead(429, {
-          'Content-Type': 'application/json',
-          'Retry-After': String(check.retryAfter),
-        });
-        res.end(JSON.stringify({ error: 'Too Many Requests', retryAfter: check.retryAfter }));
-        return;
-      }
-    }
-
     // Constant base: the client-supplied Host header must not affect parsing.
     // Targets such as `//` or `/\` still fail WHATWG parsing -> 400.
     let url;
@@ -363,6 +348,25 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
       res.writeHead(status === 'ok' ? 200 : 503, { 'Content-Type': 'application/json' });
       res.end(body);
       return;
+    }
+
+    // Per-client limit, keyed on the real client behind a trusted proxy
+    // (clientAddress). Placed after /health so probes neither count against
+    // nor get blocked by user-facing limits.
+    if (rateLimiter) {
+      const ip = clientAddress(req, trustedProxies);
+      const isWrite = req.method === 'POST' || req.method === 'PATCH' || req.method === 'DELETE';
+      const bucket = isWrite ? 'http-write' : 'http-read';
+      const limit = isWrite ? HTTP_WRITE_RATE : HTTP_READ_RATE;
+      const check = rateLimiter.checkLimit(ip, bucket, limit);
+      if (!check.allowed) {
+        res.writeHead(429, {
+          'Content-Type': 'application/json',
+          'Retry-After': String(check.retryAfter),
+        });
+        res.end(JSON.stringify({ error: 'Too Many Requests', retryAfter: check.retryAfter }));
+        return;
+      }
     }
 
     // Auth check — enforce when provider requires auth (e.g., auth-jwt)

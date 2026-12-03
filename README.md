@@ -149,7 +149,7 @@ The included [`render.yaml`](render.yaml) is a starting point for a Render deplo
 - **Use a persistent storage backend.** Either Azure Blob (`azure`) or an S3-compatible backend (`s3`) — `local` storage is wiped on container redeploys.
 - **Plan for cold starts.** Render's free tier sleeps after idle; a paid plan or a different host is required if you need consistent latency.
 - **Monitor `/health`.** The endpoint returns `status`, `uptime`, active room count, and any unhealthy rooms; wire it into your platform's health-check system.
-- **Consider rate limiting.** The collab server enforces a per-IP rate limit via `SIM_RATE_LIMIT_*` env vars; raise or lower as needed.
+- **Consider rate limiting.** The collab server enforces a per-IP rate limit via `SIM_RATE_LIMIT_*` env vars; raise or lower as needed. Behind a proxy or platform ingress, set `SIM_TRUSTED_PROXIES` to its address range, or all users share one bucket (see `deploy/README.md`).
 
 This project does not currently ship a hardened production deployment recipe. Production-readiness is on you.
 
