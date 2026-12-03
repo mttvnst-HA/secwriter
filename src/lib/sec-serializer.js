@@ -27,18 +27,26 @@ function escapeXmlText(s) {
     .replace(/>/g, '&gt;');
 }
 
+// Deepest element nesting walked. Real inline markup nests a few levels; a
+// deeper subtree is emitted as its escaped text so the recursion stays bounded.
+const MAX_SGML_WALK_DEPTH = 64;
+
 /**
  * Walk a DOM node tree and convert HTML back to SEC SGML inline tags.
  * This is the reverse of elemToHtml() from sec-parser.js.
  */
-function walkNodeToSgml(node) {
+function walkNodeToSgml(node, depth = 0) {
   const parts = [];
   for (const child of node.childNodes) {
     if (child.nodeType === 3) { // Text node
       parts.push(escapeXmlText(child.textContent.replace(/\u200B/g, '')));
     } else if (child.nodeType === 1) { // Element node
+      if (depth >= MAX_SGML_WALK_DEPTH) {
+        parts.push(escapeXmlText(child.textContent.replace(/\u200B/g, '')));
+        continue;
+      }
       const tag = child.tagName.toLowerCase();
-      const inner = walkNodeToSgml(child);
+      const inner = walkNodeToSgml(child, depth + 1);
 
       if (tag === 'span') {
         const cls = child.getAttribute('class') || '';
