@@ -31,6 +31,20 @@ function get(url) {
   });
 }
 
+// Raw request target (http.get normalises it): returns the full response.
+function rawGet(target) {
+  const { port } = new URL(base);
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(Number(port), '127.0.0.1', () =>
+      sock.write(`GET ${target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`));
+    let buf = '';
+    sock.setEncoding('utf8');
+    sock.on('data', (d) => { buf += d; });
+    sock.on('close', () => resolve(buf));
+    sock.on('error', reject);
+  });
+}
+
 before(async () => {
   dist = fs.mkdtempSync(path.join(os.tmpdir(), 'secwriter-static-'));
   fs.writeFileSync(path.join(dist, 'index.html'), '<!doctype html><title>SPA</title>');
@@ -108,18 +122,24 @@ describe('static SPA server', () => {
     }
   });
 
+  it('absolute-form and backslash targets are a 400, never a file', async () => {
+    // A non-special scheme keeps `\` in pathname; path.win32.join would then
+    // resolve `..\` above DIST. Asserted on every OS, exploitable on Windows.
+    for (const target of [
+      'foo://x/..\\secwriter-static-secret.txt',
+      'foo://x/assets\\..\\..\\secwriter-static-secret.txt',
+      'foo://x/assets/app-abc123.js',
+      'http://x/assets/app-abc123.js',
+    ]) {
+      const raw = await rawGet(target);
+      assert.match(raw, /^HTTP\/1\.1 400 /, target);
+      assert.ok(!raw.includes('SECRET'), target);
+    }
+  });
+
   it('an unparseable request target is a 400 and the server keeps serving', async () => {
-    const { port } = new URL(base);
     for (const target of ['//', '/\\']) {
-      const raw = await new Promise((resolve, reject) => {
-        const sock = net.connect(Number(port), '127.0.0.1', () =>
-          sock.write(`GET ${target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`));
-        let buf = '';
-        sock.setEncoding('utf8');
-        sock.on('data', (d) => { buf += d; });
-        sock.on('close', () => resolve(buf));
-        sock.on('error', reject);
-      });
+      const raw = await rawGet(target);
       assert.match(raw, /^HTTP\/1\.1 400 /, target);
     }
     assert.equal(child.exitCode, null, 'server process must still be running');
