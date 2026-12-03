@@ -42,14 +42,22 @@ collab.example.com {    # <-- change to your domain
     # handle_path strips /ws prefix → backend sees /<roomName>
     # See proxy WS-route review note above if changing VITE_COLLAB_WS_URL.
     handle_path /ws/* {
-        reverse_proxy 127.0.0.1:1234
+        reverse_proxy 127.0.0.1:1234 {
+            # Overwrite with the real client; the server rate-limits on this
+            # when SIM_TRUSTED_PROXIES lists the proxy (see deploy/README.md).
+            header_up X-Forwarded-For {remote_host}
+        }
     }
 
     # ── HTTP REST API (room CRUD, file upload/download) ─────────────────
     # Client calls: https://collab.example.com/api/rooms, /api/health, etc.
     # handle_path strips /api prefix → backend sees /rooms, /health, etc.
     handle_path /api/* {
-        reverse_proxy 127.0.0.1:1235
+        reverse_proxy 127.0.0.1:1235 {
+            # Overwrite with the real client; the server rate-limits on this
+            # when SIM_TRUSTED_PROXIES lists the proxy (see deploy/README.md).
+            header_up X-Forwarded-For {remote_host}
+        }
     }
 
     # ── Static frontend (Vite build output) ─────────────────────────────

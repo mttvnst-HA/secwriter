@@ -38,7 +38,7 @@ const http = require('node:http');
 
 const { createAuthProvider } = require('./auth/auth-provider.cjs');
 const { log } = require('./logger.cjs');
-const { createRateLimiter } = require('./rate-limiter.cjs');
+const { createRateLimiter, parseTrustedProxies, clientAddress } = require('./rate-limiter.cjs');
 const { createHttpHandler } = require('./http-handler.cjs');
 const { createMigrationCoordinator } = require('./migrate-pm-substrate.cjs');
 const { PUBLIC_TENANT, splitCompositeDocName, buildCompositeDocName } = require('./storage-shared.cjs');
@@ -92,6 +92,9 @@ function createCollabServer(config) {
     host = '127.0.0.1',
     allowedOrigin = '*',
     wsRatePerMin = Number(process.env.SIM_RATE_LIMIT_WS_PER_MIN || 10),
+    // Reverse proxies whose X-Forwarded-For is honored for rate-limit keys
+    // (rate-limiter.cjs clientAddress). Empty = key on the TCP peer only.
+    trustedProxies = parseTrustedProxies(process.env.SIM_TRUSTED_PROXIES),
     // Sub-PR 1d (#47, ADR-0006): server-side broker that converts v1 rooms
     // (Y.Text-backed html slots) to v2 (Y.XmlFragment) inside onLoadDocument,
     // before the migrated doc is handed to the client. Tests inject a custom
@@ -357,6 +360,7 @@ function createCollabServer(config) {
       allowedOrigin,
       getActiveUsers,
       rateLimiter,
+      trustedProxies,
       roomHealth,
     })
   );
@@ -506,8 +510,8 @@ function createCollabServer(config) {
       log.error('server.ws-error', { err: err && err.message });
     });
     httpServer.on('upgrade', (req, socket, head) => {
-      // Pre-auth DoS seam (§1): per-IP WS rate-limit BEFORE handleConnection.
-      const ip = socket.remoteAddress || 'unknown';
+      // Pre-auth DoS seam (§1): per-client WS rate-limit BEFORE handleConnection.
+      const ip = clientAddress(req, trustedProxies);
       const wsCheck = rateLimiter.checkLimit(ip, 'ws', wsRatePerMin);
       if (!wsCheck.allowed) {
         log.warn('ws.rate-limited', { ip, retryAfter: wsCheck.retryAfter });
