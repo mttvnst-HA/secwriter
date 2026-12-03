@@ -39,7 +39,7 @@ const http = require('node:http');
 const { createAuthProvider } = require('./auth/auth-provider.cjs');
 const { log } = require('./logger.cjs');
 const { createRateLimiter } = require('./rate-limiter.cjs');
-const { createHttpHandler } = require('./http-handler.cjs');
+const { createHttpHandler, DEFAULT_ALLOWED_ORIGIN, isOriginAllowed } = require('./http-handler.cjs');
 const { createMigrationCoordinator } = require('./migrate-pm-substrate.cjs');
 const { PUBLIC_TENANT, splitCompositeDocName, buildCompositeDocName } = require('./storage-shared.cjs');
 const { Hocuspocus } = require('@hocuspocus/server');
@@ -90,7 +90,7 @@ function createCollabServer(config) {
     authProvider = createAuthProvider(),
     rateLimiter = createRateLimiter(),
     host = '127.0.0.1',
-    allowedOrigin = '*',
+    allowedOrigin = DEFAULT_ALLOWED_ORIGIN,
     wsRatePerMin = Number(process.env.SIM_RATE_LIMIT_WS_PER_MIN || 10),
     // Sub-PR 1d (#47, ADR-0006): server-side broker that converts v1 rooms
     // (Y.Text-backed html slots) to v2 (Y.XmlFragment) inside onLoadDocument,
@@ -515,6 +515,15 @@ function createCollabServer(config) {
         socket.destroy();
         return;
       }
+      // Cross-site WebSocket guard: browsers always send Origin on a WS
+      // upgrade and CORS does not apply, so refuse origins not on the
+      // SIM_COLLAB_ORIGIN allow-list before any session is created.
+      if (!isOriginAllowed(allowedOrigin, req.headers.origin)) {
+        log.warn('ws.origin-rejected', { ip });
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       hwss.handleUpgrade(req, socket, head, (conn) => {
         // documentName + token travel in-band (provider `name`/`token`); auth
         // runs in onAuthenticate. The 3rd arg is the defaultContext.
@@ -624,7 +633,7 @@ function startFromEnv() {
     console.warn('');
   }
 
-  const allowedOrigin = process.env.SIM_COLLAB_ORIGIN || '*';
+  const allowedOrigin = process.env.SIM_COLLAB_ORIGIN || DEFAULT_ALLOWED_ORIGIN;
   const authProvider = createAuthProvider();
   const server = createCollabServer({ storage, host: HOST, allowedOrigin, authProvider });
 

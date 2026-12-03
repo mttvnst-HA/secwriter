@@ -469,25 +469,66 @@ describe('HTTP endpoints', () => {
     }
   });
 
-  it('CORS: defaults to wildcard, reflects custom allowedOrigin', async () => {
-    // Default handler (already running) should return *
-    const resp = await httpGet(`${baseUrl}/rooms`);
-    assert.strictEqual(resp.headers['access-control-allow-origin'], '*');
-
-    // Custom origin via allowedOrigin option
-    const { createHttpHandler } = require('../http-handler.cjs');
-    const customHandler = createHttpHandler({
-      storage, boundDocs: new Map(), flushRoom: async () => {},
-      maxDocBytes: 8 * 1024 * 1024, allowedOrigin: 'https://example.com',
+  // Raw request with an optional Origin header (httpGet cannot send headers).
+  function originRequest(url, method, origin) {
+    return new Promise((resolve, reject) => {
+      const headers = origin ? { Origin: origin, 'Access-Control-Request-Method': method } : {};
+      const req = http.request(url, { method, headers }, (res) => {
+        res.resume();
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }));
+      });
+      req.on('error', reject);
+      req.end();
     });
-    const srv = http.createServer(customHandler);
-    await new Promise(r => srv.listen(0, '127.0.0.1', r));
-    const port = srv.address().port;
+  }
+
+  it('CORS: default allows only local frontends, refuses other origins', async () => {
+    // Default handler (already running, no allowedOrigin, auth=none).
+    const ok = await originRequest(`${baseUrl}/rooms`, 'GET', 'http://localhost:5173');
+    assert.strictEqual(ok.status, 200);
+    assert.strictEqual(ok.headers['access-control-allow-origin'], 'http://localhost:5173');
+    assert.strictEqual(ok.headers['vary'], 'Origin');
+
+    for (const method of ['GET', 'POST', 'OPTIONS']) {
+      const bad = await originRequest(`${baseUrl}/rooms`, method, 'https://evil.example');
+      assert.strictEqual(bad.status, 403, `${method} from foreign origin`);
+      assert.strictEqual(bad.headers['access-control-allow-origin'], undefined);
+      assert.strictEqual(bad.headers['access-control-allow-methods'], undefined);
+    }
+
+    // Non-browser client (no Origin) is unaffected and gets no CORS grant.
+    const plain = await httpGet(`${baseUrl}/rooms`);
+    assert.strictEqual(plain.status, 200);
+    assert.strictEqual(plain.headers['access-control-allow-origin'], undefined);
+  });
+
+  it('CORS: custom allowedOrigin list and explicit wildcard', async () => {
+    const { createHttpHandler } = require('../http-handler.cjs');
+    const mk = async (allowedOrigin) => {
+      const srv = http.createServer(createHttpHandler({
+        storage, boundDocs: new Map(), flushRoom: async () => {},
+        maxDocBytes: 8 * 1024 * 1024, allowedOrigin,
+      }));
+      await new Promise(r => srv.listen(0, '127.0.0.1', r));
+      return { srv, url: `http://127.0.0.1:${srv.address().port}/rooms` };
+    };
+    const custom = await mk('https://example.com, https://app.example.com');
+    const wild = await mk('*');
     try {
-      const r2 = await httpGet(`http://127.0.0.1:${port}/rooms`);
-      assert.strictEqual(r2.headers['access-control-allow-origin'], 'https://example.com');
+      for (const o of ['https://example.com', 'https://app.example.com']) {
+        const pre = await originRequest(custom.url, 'OPTIONS', o);
+        assert.strictEqual(pre.status, 204);
+        assert.strictEqual(pre.headers['access-control-allow-origin'], o);
+      }
+      const local = await originRequest(custom.url, 'OPTIONS', 'http://localhost:5173');
+      assert.strictEqual(local.status, 403, 'custom list replaces the default');
+
+      const w = await originRequest(wild.url, 'OPTIONS', 'https://evil.example');
+      assert.strictEqual(w.status, 204);
+      assert.strictEqual(w.headers['access-control-allow-origin'], '*');
     } finally {
-      srv.close();
+      custom.srv.close();
+      wild.srv.close();
     }
   });
 

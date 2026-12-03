@@ -17,6 +17,21 @@ const { migrateRoom, exceedsMigrationLimits } = require('./migrate-pm-substrate.
 const { log } = require('./logger.cjs');
 const { Parser: XmlTokenParser } = require('htmlparser2');
 const { sanitize, PUBLIC_TENANT, buildCompositeDocName } = require('./storage-shared.cjs');
+// Browser origins allowed when SIM_COLLAB_ORIGIN is unset: the app's own local
+// frontends (Vite dev 5173, Vite preview 4173, `npm start` 8080). Never `*` by
+// default: under auth=none the network boundary is the only access control,
+// and a wildcard lets any website the user visits read and write rooms.
+const DEFAULT_ALLOWED_ORIGIN = ['localhost', '127.0.0.1']
+  .flatMap((h) => [5173, 4173, 8080].map((p) => `http://${h}:${p}`)).join(',');
+
+// `allowedOrigin` is a comma-separated list; `*` allows any origin. A request
+// with no Origin header is not from a cross-site browser page, so it passes.
+function isOriginAllowed(allowedOrigin, origin) {
+  if (origin === undefined) return true;
+  const list = String(allowedOrigin).split(',').map((s) => s.trim());
+  return list.includes('*') || list.includes(origin);
+}
+
 const { authorize, checkPrincipal, roleOf, ACTION, GRANTABLE_ROLES,
   resolveRole, pendingInviteTtlMs, normalizeEmail, isValidEmailShape, isSafeAclKey, isPendingExpired,
   exceedsAclByteCap, MAX_PENDING_INVITES } = require('./auth/authorize.cjs');
@@ -98,7 +113,7 @@ function assertSecParseLimits(xml) {
  *   alone — same behavior those harnesses relied on before the seam existed.
  * @param {number} deps.maxDocBytes
  */
-function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactionally, revokeLiveSessions, withAclLock, maxDocBytes, authProvider, allowedOrigin = '*', getActiveUsers, rateLimiter, roomHealth }) {
+function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactionally, revokeLiveSessions, withAclLock, maxDocBytes, authProvider, allowedOrigin = DEFAULT_ALLOWED_ORIGIN, getActiveUsers, rateLimiter, roomHealth }) {
   // Parse rate limit config once at handler creation, not per-request
   const HTTP_READ_RATE = Number(process.env.SIM_RATE_LIMIT_HTTP_READ_PER_MIN || 60);
   const HTTP_WRITE_RATE = Number(process.env.SIM_RATE_LIMIT_HTTP_WRITE_PER_MIN || 20);
@@ -251,10 +266,23 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
   }
 
   const handleRequest = async (req, res) => {
-    // CORS — default wildcard for dev; restrict via SIM_COLLAB_ORIGIN in production
-    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Actor-Id');
+    // CORS: allow-list from SIM_COLLAB_ORIGIN (default: local frontends).
+    // A disallowed Origin is refused outright, not just left without CORS
+    // headers: "simple" cross-site POSTs (e.g. /upload) execute server-side
+    // even when the browser hides the response.
+    const reqOrigin = req.headers.origin;
+    res.setHeader('Vary', 'Origin');
+    if (!isOriginAllowed(allowedOrigin, reqOrigin)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('Origin not allowed');
+      return;
+    }
+    const anyOrigin = isOriginAllowed(allowedOrigin, '*');
+    if (anyOrigin || reqOrigin !== undefined) {
+      res.setHeader('Access-Control-Allow-Origin', anyOrigin ? '*' : reqOrigin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Actor-Id');
+    }
     if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
     if (rateLimiter) {
@@ -1009,4 +1037,4 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
   return (req, res) => handleRequest(req, res).catch(err => failRequest(res, err));
 }
 
-module.exports = { createHttpHandler };
+module.exports = { createHttpHandler, DEFAULT_ALLOWED_ORIGIN, isOriginAllowed };

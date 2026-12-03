@@ -48,6 +48,26 @@ async function boot(config) {
 // ── Test 1 — cross-tenant + non-canonical rejection, ZERO fetch ─────────────
 
 describe('Hocuspocus relay — WS-level security', () => {
+  it('rejects WS upgrades from origins outside the allow-list (auth=none)', async () => {
+    const storage = { readRoom: async () => null, writeRoom: async () => {}, readAcl: async () => null };
+    const { srv, url } = await boot({ storage, authProvider: { requiresAuth: false } });
+    // Resolves with the HTTP status of a refused upgrade, or 101 on success.
+    const tryOrigin = (origin) => new Promise((resolve) => {
+      const ws = new WS(url, origin ? { origin } : {});
+      ws.on('unexpected-response', (_req, res) => { resolve(res.statusCode); ws.terminate(); });
+      ws.on('open', () => { resolve(101); ws.close(); });
+      ws.on('error', () => {});
+    });
+    try {
+      assert.strictEqual(await tryOrigin('https://evil.example'), 403);
+      assert.strictEqual(await tryOrigin('null'), 403);
+      assert.strictEqual(await tryOrigin('http://localhost:5173'), 101);
+      assert.strictEqual(await tryOrigin(undefined), 101, 'non-browser client (no Origin)');
+    } finally {
+      srv.cleanup?.(); srv.httpServer.close();
+    }
+  });
+
   it('rejects cross-tenant + non-canonical names via provider name, before load (zero fetch)', async () => {
     let fetchCalls = 0;
     const storage = {

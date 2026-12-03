@@ -62,7 +62,7 @@ Set these before `npm run build`. Vite inlines them into the JS bundle.
 | `SIM_AUTH_JWT_PUBLIC_KEY` | (path to RS256 PEM) | - |
 | `SIM_AUTH_JWT_ISSUER` | (expected issuer) | - |
 | `SIM_AUTH_JWT_AUDIENCE` | (expected audience) | - |
-| `SIM_COLLAB_ORIGIN` | `https://collab.example.com` | `*` |
+| `SIM_COLLAB_ORIGIN` | `https://collab.example.com` | local frontends (`http://localhost:5173` etc.) |
 | `SIM_LOG_FORMAT` | `json` | `text` |
 | `SIM_STORAGE_BACKEND` | `local` or `azure` | `local` |
 | `SIM_RATE_LIMIT_WS_PER_MIN` | `10` | `10` |
