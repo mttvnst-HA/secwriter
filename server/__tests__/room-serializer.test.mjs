@@ -714,7 +714,7 @@ describe('serializeRoom - raw table/ref strings are bounded before parsing', () 
   };
 
   it('fails fast on deeply nested markup in each raw slot', async () => {
-    const deep = '<span>'.repeat(300_000) + 'x'; // 1.8 MB, under the slot budget
+    const deep = '<span>'.repeat(60_000) + 'x'; // charged 1.8 MB, under the slot budget
     for (const setSlot of [legacyTable(deep), legacyRef(deep), bareStringRef(deep)]) {
       const t0 = Date.now();
       await assert.rejects(serializeRoom(build(setSlot)), /nested more than 64 levels/);
@@ -724,9 +724,27 @@ describe('serializeRoom - raw table/ref strings are bounded before parsing', () 
 
   it('charges raw strings to the render budget', async () => {
     const big = 'a'.repeat(2 * 1024 * 1024 + 1);
+    // Escaping writes each `>` as `&gt;`, so raw text is charged 5x its length.
+    const escapes = '>'.repeat(450_000);
+    // A bare `&` builds two DOM nodes; this string builds 20,000.
+    const entities = '&'.repeat(10_000);
     for (const setSlot of [legacyTable(big), legacyRef(big), bareStringRef(big)]) {
       await assert.rejects(serializeRoom(build(setSlot)), /exceeds budget/);
     }
+    for (const setSlot of [legacyTable(escapes), legacyRef(escapes), bareStringRef(escapes)]) {
+      await assert.rejects(serializeRoom(build(setSlot)), /exceeds budget/);
+    }
+    for (const setSlot of [legacyTable(entities), legacyRef(entities), bareStringRef(entities)]) {
+      await assert.rejects(serializeRoom(build(setSlot)), /more than 16384 nodes/);
+    }
+    // Strings under the per-string node cap still count toward the room total.
+    const t0 = Date.now();
+    await assert.rejects(serializeRoom(build((b) => {
+      b.set('type', 'table');
+      const row = Array.from({ length: 20 }, () => ({ text: '&'.repeat(8_000), colspan: 1 }));
+      b.set('table', JSON.stringify({ columns: 20, rows: [row] }));
+    })), /exceeds budget/);
+    assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
   });
 
   it('still exports shallow legacy table and ref strings', async () => {
