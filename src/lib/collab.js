@@ -798,7 +798,7 @@ export function publishLintMutedNlpToDoc(ydoc, yLintMutedNlp, entries) {
  * Snapshot the current document state as a plain block array by walking
  * the ordering in `yOrder` and resolving each ID against `yStore`.
  */
-export function yBlocksToArray(yOrder, yStore) {
+export function yBlocksToArray(yOrder, yStore, fallbackFor) {
   const out = [];
   // One linear pass: an indexed yOrder.get(i) loop is O(L^2) when a client
   // puts a long string-content item into `order`. Ids must be strings, and
@@ -811,9 +811,27 @@ export function yBlocksToArray(yOrder, yStore) {
     // Peers choose the slot's type. Read only a Y.Map (the one Yjs type with
     // get() and no toArray(); duck-typed for the server's CJS yjs): a string
     // or other value made yMapToBlock throw and failed the whole room.
-    if (ymap && typeof ymap.get === 'function' && typeof ymap.toArray !== 'function') {
+    if (!ymap || typeof ymap.get !== 'function' || typeof ymap.toArray === 'function') continue;
+    if (!fallbackFor) {
       out.push(yMapToBlock(ymap));
+      continue;
     }
+    // Browser rereads: a block over the text budget keeps the caller's last
+    // known copy, with scalars from the store; one with none is left out.
+    const block = readUnlessOverBudget(() => yMapToBlock(ymap));
+    if (block) {
+      out.push(block);
+      continue;
+    }
+    const prev = fallbackFor(id);
+    if (!prev) continue;
+    const merged = { ...prev };
+    for (const k of SCALAR_KEYS) {
+      const v = ymap.get(k);
+      if (v === undefined) delete merged[k];
+      else merged[k] = v;
+    }
+    out.push(merged);
   }
   return out;
 }
