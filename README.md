@@ -111,7 +111,8 @@ Copy `.env.example` to `.env.local` and edit. Common variables:
 | `SIM_AUTH_JWT_SECRET` | — | Required when `SIM_AUTH_PROVIDER=jwt` |
 | `SIM_AUTH_JWT_ISSUER` | — | Expected token issuer |
 | `SIM_AUTH_JWT_AUDIENCE` | — | Expected token audience |
-| `SIM_COLLAB_ORIGIN` | `*` | CORS allowed origin |
+| `SIM_COLLAB_ORIGIN` | `http://localhost:5173`, `http://127.0.0.1:5173` (also ports 4173, 8080) | Comma-separated browser origins allowed for CORS and WebSocket; others get 403. `*` allows any origin |
+| `SIM_COLLAB_ALLOWED_HOSTS` | - | auth=none only: extra comma-separated `Host` names to accept (DNS-rebinding guard). IP addresses, `localhost` and `SIM_COLLAB_ORIGIN` hostnames are always accepted; `*` disables the check |
 | `VITE_COLLAB_WS_URL` | `ws://127.0.0.1:1234/` | Client-side collab WebSocket URL |
 | `VITE_COLLAB_HTTP_URL` | `http://127.0.0.1:1234` | Client-side collab HTTP base URL |
 

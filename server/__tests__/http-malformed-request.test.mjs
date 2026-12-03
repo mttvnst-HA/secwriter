@@ -34,6 +34,9 @@ async function startServer(deps) {
     boundDocs: new Map(),
     flushRoom: async () => true,
     maxDocBytes: 1024 * 1024,
+    // These tests send placeholder Host values; the auth=none DNS-rebinding
+    // Host check is covered in http-endpoints.test.mjs.
+    allowedHosts: '*',
     ...deps,
   }));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
