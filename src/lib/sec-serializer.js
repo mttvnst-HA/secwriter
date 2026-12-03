@@ -88,12 +88,27 @@ function walkNodeToSgml(node, depth = 0) {
   return parts.join('');
 }
 
+// Check run on each string before htmlToSgml parses it, active only inside
+// withSgmlParseGuard (the server store path, which bounds the DOM size).
+let parseGuard = null;
+
+export function withSgmlParseGuard(guard, fn) {
+  const prev = parseGuard;
+  parseGuard = guard;
+  try {
+    return fn();
+  } finally {
+    parseGuard = prev;
+  }
+}
+
 /**
  * Convert editor HTML back to SEC SGML inline tags.
  * Uses DOM parsing to correctly handle nested and cross-nested spans.
  */
 function htmlToSgml(html) {
   if (!html) return '';
+  if (parseGuard) parseGuard(html);
 
   // Escape ampersands that aren't already entities for valid XML parsing
   let safeHtml = html.replace(/&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[\da-fA-F]+;)/g, '&amp;');

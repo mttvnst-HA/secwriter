@@ -713,13 +713,38 @@ describe('serializeRoom - raw table/ref strings are bounded before parsing', () 
     ref.set('entries', new Y.Array());
   };
 
-  it('fails fast on deeply nested markup in each raw slot', async () => {
+  it('fails fast on deeply nested markup or DOM floods in each raw slot', async () => {
     const deep = '<span>'.repeat(300_000) + 'x'; // 1.8 MB, under the slot budget
     for (const setSlot of [legacyTable(deep), legacyRef(deep), bareStringRef(deep)]) {
       const t0 = Date.now();
       await assert.rejects(serializeRoom(build(setSlot)), /nested more than 64 levels/);
       assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
     }
+    // Just under the 2 MB slot budget each: bare `&` (rewritten to `&amp;`),
+    // character references and empty elements, in every raw slot and as
+    // rendered block html (text of `&` renders to `&amp;` entities).
+    const fill = (unit) => unit.repeat(Math.floor((2 * 1024 * 1024 - 64) / unit.length));
+    const floods = [fill('&'), fill('&#38;'), fill('<x/>')];
+    const renderedHtml = (b) => {
+      b.set('type', 'txt');
+      b.get('html').insert(0, '&'.repeat(400_000)); // renders as 2 MB of &amp;
+    };
+    const cases = floods.flatMap((f) => [legacyTable(f), legacyRef(f), bareStringRef(f)]);
+    for (const setSlot of [...cases, renderedHtml]) {
+      const t0 = Date.now();
+      await assert.rejects(serializeRoom(build(setSlot)), /more than 200000 DOM nodes/);
+      assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
+    }
+    // The store total is bounded too: strings each under the limit add up.
+    const part = '&#38;'.repeat(60_000); // 3 nodes per reference: ~180,000 each
+    await assert.rejects(serializeRoom(build((b) => {
+      b.set('type', 'table');
+      b.set('table', JSON.stringify({ columns: 3, rows: [[{ text: part }, { text: part }, { text: part }]] }));
+    })), /store would build more than 400000 DOM nodes/);
+    await serializeRoom(build((b) => {
+      b.set('type', 'table');
+      b.set('table', JSON.stringify({ columns: 2, rows: [[{ text: part }, { text: part }]] }));
+    }));
   });
 
   it('charges raw strings to the render budget', async () => {
@@ -730,6 +755,16 @@ describe('serializeRoom - raw table/ref strings are bounded before parsing', () 
   });
 
   it('still exports shallow legacy table and ref strings', async () => {
+    // The largest reference section on the store path (~48,000 DOM nodes).
+    const { readFileSync } = await import('node:fs');
+    const { parseSEC } = await import('../../src/lib/sec-parser.js');
+    const { decodeWindows1252 } = await import('../../src/lib/encoding.js');
+    const { migrateRoom } = require_('../migrate-pm-substrate.cjs');
+    const file = new URL('../../reference/UFGS_M/23 52 33.02 20.SEC', import.meta.url);
+    const ydoc = new Y.Doc();
+    seedRoomFromBlocks(ydoc, parseSEC(decodeWindows1252(readFileSync(file))));
+    migrateRoom(ydoc);
+    assert.ok((await serializeRoom(ydoc)).secBytes.length > 100_000);
     const mark = '<span class="mark-rid">ASTM C33</span>';
     const t = Buffer.from((await serializeRoom(build(legacyTable(mark)))).secBytes).toString('latin1');
     assert.ok(t.includes('<RID>ASTM C33</RID>'));
