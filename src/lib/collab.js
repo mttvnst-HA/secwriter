@@ -406,20 +406,26 @@ function finiteNumber(v) {
 
 /**
  * Snapshot a Y.Map<string, scalar> as a plain object. Only bounded scalars are
- * kept; `mta` is the one object value (NAME -> CONTENT strings).
+ * kept; `mta` is the one object value (NAME -> CONTENT strings). A key whose
+ * value fails the check is reported as `undefined`, not omitted, so the
+ * client's `{ ...prev, ...remote }` merge clears its stale value (matching
+ * what the server exports) and the next publishMeta deletes the bad value.
  */
 export function readYMeta(yMeta) {
   const out = {};
   yMeta.forEach((value, key) => {
     if (key === 'mta') {
-      if (!value || Object.getPrototypeOf(value) !== Object.prototype) return;
+      if (!value || Object.getPrototypeOf(value) !== Object.prototype) {
+        out[key] = undefined;
+        return;
+      }
       const mta = {};
       for (const [name, content] of Object.entries(value)) {
         if (isBoundedString(name) && isBoundedString(content)) mta[name] = content;
       }
       out[key] = mta;
-    } else if (isSafeScalar(value)) {
-      out[key] = value;
+    } else {
+      out[key] = isSafeScalar(value) ? value : undefined;
     }
   });
   return out;
@@ -793,7 +799,12 @@ export function yBlocksToArray(yOrder, yStore) {
     if (typeof id !== 'string' || seen.has(id)) continue;
     seen.add(id);
     const ymap = yStore.get(id);
-    if (ymap) out.push(yMapToBlock(ymap));
+    // Peers choose the slot's type. Read only a Y.Map (the one Yjs type with
+    // get() and no toArray(); duck-typed for the server's CJS yjs): a string
+    // or other value made yMapToBlock throw and failed the whole room.
+    if (ymap && typeof ymap.get === 'function' && typeof ymap.toArray !== 'function') {
+      out.push(yMapToBlock(ymap));
+    }
   }
   return out;
 }
