@@ -12,18 +12,13 @@
 // CJS seedRoomFromBlocks avoids the Yjs dual-package hazard — ESM collab.js
 // creates Y.Map/Y.Text from the ESM Yjs copy, which fails instanceof checks
 // against CJS Y.Docs. room-serializer uses the same CJS Yjs as the server.
-const { seedRoomFromBlocks } = require('./room-serializer.cjs');
+const { seedRoomFromBlocks, assertSecNestingDepth } = require('./room-serializer.cjs');
 const { migrateRoom, exceedsMigrationLimits } = require('./migrate-pm-substrate.cjs');
 const { log } = require('./logger.cjs');
-const { Parser: XmlTokenParser } = require('htmlparser2');
 const { sanitize, PUBLIC_TENANT, buildCompositeDocName } = require('./storage-shared.cjs');
 const { authorize, checkPrincipal, roleOf, ACTION, GRANTABLE_ROLES,
   resolveRole, pendingInviteTtlMs, normalizeEmail, isValidEmailShape, isSafeAclKey, isPendingExpired,
   exceedsAclByteCap, MAX_PENDING_INVITES } = require('./auth/authorize.cjs');
-
-// Deepest element nesting an uploaded .SEC may have. The 689
-// reference/UFGS_M files nest at most 17 deep.
-const MAX_SEC_NESTING_DEPTH = 64;
 
 // GET /rooms lists peer-written meta. Only bounded strings are emitted: a
 // shared type would be stringified (unbounded toDelta) by displayName and the
@@ -31,29 +26,6 @@ const MAX_SEC_NESTING_DEPTH = 64;
 const MAX_LISTING_META_CHARS = 16 * 1024;
 function listingMetaString(v) {
   return typeof v === 'string' && v.length > 0 && v.length <= MAX_LISTING_META_CHARS ? v : null;
-}
-
-/**
- * Reject an upload whose elements nest deeper than MAX_SEC_NESTING_DEPTH
- * before it reaches the DOM. linkedom builds its tree with htmlparser2, whose
- * open-element stack costs O(depth) per tag, so a deep chain is quadratic
- * before parseSEC runs; parseSEC's recursive walkers also need the bound.
- * This pass uses the same tokenizer and options as linkedom's XML parse, so
- * its depth is the depth of the tree linkedom would build, and it aborts
- * as soon as the limit is crossed, keeping the stack (and the cost) bounded.
- */
-function assertSecNestingDepth(xml) {
-  let depth = 0;
-  const tokenizer = new XmlTokenParser({
-    onopentag() {
-      if (++depth > MAX_SEC_NESTING_DEPTH) {
-        throw new Error(`elements nested more than ${MAX_SEC_NESTING_DEPTH} levels deep`);
-      }
-    },
-    onclosetag() { depth--; },
-  }, { lowerCaseAttributeNames: false, decodeEntities: true, xmlMode: true });
-  tokenizer.write(xml);
-  tokenizer.end();
 }
 
 /**

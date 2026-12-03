@@ -450,6 +450,12 @@ describe('serializeSEC', () => {
       html: '<b>A<b class="x">B</b></b>\nbody' }], META);
     expect(ok).toContain('<THD>');
     expect(ok).toContain('body');
+
+    // Markup nested past the walk limit is flattened, not a stack overflow.
+    const deep = '<b>'.repeat(20000) + 'deep &amp; text' + '</b>'.repeat(20000);
+    const flat = serializeSEC([{ id: '1', type: 'txt', part: 1, depth: 0, html: deep }], META);
+    expect(flat).toContain('deep &amp; text');
+    expect(flat.match(/<BLD>/g).length).toBeLessThanOrEqual(64);
   });
 
   it('serializes tbl blocks with revision wrapper', () => {

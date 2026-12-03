@@ -9,6 +9,7 @@
 'use strict';
 
 const Y = require('yjs');
+const { Parser: XmlTokenParser } = require('htmlparser2');
 const { SCHEMA_VERSION_KEY, MIGRATION_PARTIAL_KEY } = require('./migrate-pm-substrate.cjs');
 
 // Lazy-loaded ESM module references (cached after first import)
@@ -18,12 +19,63 @@ let _yBlocksToArray = null;
 let _readYMeta = null;
 let _readComments = null;
 let _withRenderBudget = null;
+let _chargeRenderBudget = null;
 
 // Rendered-html budget for one store (chars). The largest UFGS block renders
 // to ~22K chars and the largest section to ~0.5M; over a cap the store fails
 // for this room only (TextDeltaBudgetError, caught by _doStore).
 const MAX_RENDER_SLOT_CHARS = 2 * 1024 * 1024;
 const MAX_RENDER_ROOM_CHARS = 32 * 1024 * 1024;
+
+// Deepest element nesting an uploaded .SEC (or a markup string the store
+// parses) may have. The 689 reference/UFGS_M files nest at most 17 deep.
+const MAX_SEC_NESTING_DEPTH = 64;
+
+/**
+ * Reject markup whose elements nest deeper than MAX_SEC_NESTING_DEPTH
+ * before it reaches the DOM. linkedom builds its tree with htmlparser2, whose
+ * open-element stack costs O(depth) per tag, so a deep chain is quadratic
+ * before parseSEC / htmlToSgml run; their recursive walkers also need the bound.
+ * This pass uses the same tokenizer and options as linkedom's XML parse, so
+ * its depth is the depth of the tree linkedom would build, and it aborts
+ * as soon as the limit is crossed, keeping the stack (and the cost) bounded.
+ */
+function assertSecNestingDepth(xml) {
+  let depth = 0;
+  const tokenizer = new XmlTokenParser({
+    onopentag() {
+      if (++depth > MAX_SEC_NESTING_DEPTH) {
+        throw new Error(`elements nested more than ${MAX_SEC_NESTING_DEPTH} levels deep`);
+      }
+    },
+    onclosetag() { depth--; },
+  }, { lowerCaseAttributeNames: false, decodeEntities: true, xmlMode: true });
+  tokenizer.write(xml);
+  tokenizer.end();
+}
+
+// Table cell text and ref org/rid/rtl can be raw peer strings (legacy JSON
+// `table`/`ref` slots, bare-string ref fields) that no renderer charged or
+// shaped, and htmlToSgml parses each one. Charge them to the render budget
+// and bound their nesting before serializeSEC sees them.
+function boundTableRefStrings(block) {
+  const check = (s) => {
+    if (typeof s !== 'string' || !s) return;
+    _chargeRenderBudget(s.length);
+    // htmlToSgml parses `<br>` as `<br/>`; a bare one would count as nesting.
+    assertSecNestingDepth(s.replace(/<br\s*\/?>/gi, '<br/>'));
+  };
+  const rows = Array.isArray(block.table?.rows) ? block.table.rows : [];
+  for (const row of rows) {
+    if (!Array.isArray(row)) continue;
+    for (const cell of row) check(cell?.text);
+  }
+  if (block.ref) {
+    check(block.ref.org);
+    const entries = Array.isArray(block.ref.entries) ? block.ref.entries : [];
+    for (const e of entries) { check(e?.rid); check(e?.rtl); }
+  }
+}
 // _readLint was removed in #140 — lint sidecar v1 logic is now inlined in
 // serializeLintSidecar() to remain synchronous and avoid dual-package hazard.
 
@@ -36,6 +88,7 @@ async function loadModules() {
     import('../src/lib/ytext-delta.js'),
   ]);
   _withRenderBudget = deltaMod.withRenderBudget;
+  _chargeRenderBudget = deltaMod.chargeRenderBudget;
   _serializeSEC = serMod.serializeSEC;
   _encodeWindows1252 = encMod.encodeWindows1252;
   _yBlocksToArray = collabMod.yBlocksToArray;
@@ -65,8 +118,11 @@ async function serializeRoom(ydoc) {
   const ydocBytes = Y.encodeStateAsUpdate(ydoc);
 
   // 2. .SEC file
-  const blocks = _withRenderBudget(MAX_RENDER_SLOT_CHARS, MAX_RENDER_ROOM_CHARS,
-    () => _yBlocksToArray(yOrder, yStore));
+  const blocks = _withRenderBudget(MAX_RENDER_SLOT_CHARS, MAX_RENDER_ROOM_CHARS, () => {
+    const out = _yBlocksToArray(yOrder, yStore);
+    for (const b of out) boundTableRefStrings(b);
+    return out;
+  });
   // Dual-package hazard: CJS require('yjs') and ESM import('yjs') may load
   // separate copies. yMapToBlock now uses duck-type checks (toDelta) instead
   // of instanceof Y.Text, so formatting attributes are preserved even when
@@ -259,4 +315,4 @@ function seedRoomFromBlocks(ydoc, blocks) {
   }, 'seed');
 }
 
-module.exports = { serializeRoom, seedRoomFromBlocks, serializeLintSidecar };
+module.exports = { serializeRoom, seedRoomFromBlocks, serializeLintSidecar, assertSecNestingDepth };

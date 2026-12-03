@@ -628,3 +628,64 @@ describe('serializeRoom - store slots that are not a Y.Map', () => {
     assert.ok(Buffer.from(secBytes).toString('latin1').includes('Valid block text.'));
   });
 });
+
+describe('serializeRoom - raw table/ref strings are bounded before parsing', () => {
+  const Y = require_('yjs');
+  const build = (setSlot) => {
+    const ydoc = new Y.Doc();
+    ydoc.transact(() => {
+      const b = new Y.Map();
+      ydoc.getMap('store').set('x1', b);
+      b.set('id', 'x1');
+      b.set('part', 1);
+      b.set('depth', 0);
+      b.set('html', new Y.Text());
+      setSlot(b);
+      ydoc.getArray('order').push(['x1']);
+    });
+    return ydoc;
+  };
+  const legacyTable = (text) => (b) => {
+    b.set('type', 'table');
+    b.set('table', JSON.stringify({ columns: 1, rows: [[{ text, colspan: 1 }]] }));
+  };
+  const legacyRef = (rid) => (b) => {
+    b.set('type', 'ref');
+    b.set('ref', JSON.stringify({ org: 'ASTM', entries: [{ rid, rtl: 'Title' }] }));
+  };
+  const bareStringRef = (org) => (b) => {
+    b.set('type', 'ref');
+    const ref = new Y.Map();
+    b.set('ref', ref);
+    ref.set('org', org);
+    ref.set('entries', new Y.Array());
+  };
+
+  it('fails fast on deeply nested markup in each raw slot', async () => {
+    const deep = '<span>'.repeat(300_000) + 'x'; // 1.8 MB, under the slot budget
+    for (const setSlot of [legacyTable(deep), legacyRef(deep), bareStringRef(deep)]) {
+      const t0 = Date.now();
+      await assert.rejects(serializeRoom(build(setSlot)), /nested more than 64 levels/);
+      assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
+    }
+  });
+
+  it('charges raw strings to the render budget', async () => {
+    const big = 'a'.repeat(2 * 1024 * 1024 + 1);
+    for (const setSlot of [legacyTable(big), legacyRef(big), bareStringRef(big)]) {
+      await assert.rejects(serializeRoom(build(setSlot)), /exceeds budget/);
+    }
+  });
+
+  it('still exports shallow legacy table and ref strings', async () => {
+    const mark = '<span class="mark-rid">ASTM C33</span>';
+    const t = Buffer.from((await serializeRoom(build(legacyTable(mark)))).secBytes).toString('latin1');
+    assert.ok(t.includes('<RID>ASTM C33</RID>'));
+    // Many hard breaks (rendered as bare <br>) are not nesting.
+    const lines = Array.from({ length: 200 }, (_, i) => `line${i}`).join('<br>');
+    const l = Buffer.from((await serializeRoom(build(legacyTable(lines)))).secBytes).toString('latin1');
+    assert.ok(l.includes('line199'));
+    const r = Buffer.from((await serializeRoom(build(legacyRef('ASTM D2487')))).secBytes).toString('latin1');
+    assert.ok(r.includes('<RID>ASTM D2487</RID>'));
+  });
+});
