@@ -745,6 +745,12 @@ describe('serializeRoom - raw table/ref strings are bounded before parsing', () 
       b.set('table', JSON.stringify({ columns: 20, rows: [row] }));
     })), /exceeds budget/);
     assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
+    // Html slots are bounded the same way: each `&` renders as an `&amp;`
+    // entity, one DOM node apiece, in only 100 KB of rendered html.
+    await assert.rejects(serializeRoom(build((b) => {
+      b.set('type', 'txt');
+      b.get('html').insert(0, '&'.repeat(20_000));
+    })), /more than 16384 nodes/);
   });
 
   it('still exports shallow legacy table and ref strings', async () => {

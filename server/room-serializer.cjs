@@ -33,13 +33,13 @@ const MAX_RENDER_ROOM_CHARS = 32 * 1024 * 1024;
 // nest at most 17 deep.
 const MAX_SEC_NESTING_DEPTH = 64;
 
-// linkedom spends a few hundred bytes per DOM node, and a raw string can
-// yield two nodes per byte (a bare `&`). Each node of a raw string is charged
-// this many chars, which holds one string to MAX_RAW_STRING_NODES and the
+// linkedom spends a few hundred bytes per DOM node, and a string can yield
+// two nodes per byte (a bare `&`). Each node of a string the store parses is
+// charged this many chars, which holds one string to MAX_STRING_NODES and the
 // whole room to MAX_RENDER_ROOM_CHARS / 128 = 262,144 nodes, near the
 // 200,000-node cap http-handler applies to a whole uploaded file.
-const RAW_NODE_CHARS = 128;
-const MAX_RAW_STRING_NODES = Math.floor(MAX_RENDER_SLOT_CHARS / RAW_NODE_CHARS);
+const NODE_CHARS = 128;
+const MAX_STRING_NODES = Math.floor(MAX_RENDER_SLOT_CHARS / NODE_CHARS);
 
 // htmlToSgml escapes the text it writes, so a bare `&` (one char) becomes
 // `&amp;` (five). Nothing else grows faster (`<i/>` becomes `<ITA></ITA>`),
@@ -48,7 +48,7 @@ const RAW_SGML_EXPANSION = 5;
 
 /**
  * Reject markup whose elements nest deeper than MAX_SEC_NESTING_DEPTH, or
- * that would build more than MAX_RAW_STRING_NODES DOM nodes, before it
+ * that would build more than MAX_STRING_NODES DOM nodes, before it
  * reaches the DOM, and return its node count. linkedom builds its tree with
  * htmlparser2, whose open-element stack costs O(depth) per tag, so a deep
  * chain is quadratic before htmlToSgml runs; its recursive walker also needs
@@ -64,8 +64,8 @@ function assertSecParseLimits(xml) {
   let depth = 0;
   let nodes = 0;
   const count = (n = 1) => {
-    if ((nodes += n) > MAX_RAW_STRING_NODES) {
-      throw new Error(`markup has more than ${MAX_RAW_STRING_NODES} nodes`);
+    if ((nodes += n) > MAX_STRING_NODES) {
+      throw new Error(`markup has more than ${MAX_STRING_NODES} nodes`);
     }
   };
   for (let i = xml.indexOf('&'); i !== -1; i = xml.indexOf('&', i + 1)) count(2);
@@ -86,6 +86,12 @@ function assertSecParseLimits(xml) {
   tokenizer.write(xml);
   tokenizer.end();
   return nodes;
+}
+
+// Bound and charge the DOM htmlToSgml will build from one markup string.
+function chargeMarkupNodes(s) {
+  // htmlToSgml parses `<br>` as `<br/>`; a bare one would count as nesting.
+  _chargeRenderBudget(assertSecParseLimits(s.replace(/<br\s*\/?>/gi, '<br/>')) * NODE_CHARS);
 }
 
 // Upper bound on the markup serializeTable writes for one <COL> line, one
@@ -119,9 +125,7 @@ function boundTableRefStrings(block) {
   const check = (s) => {
     if (typeof s !== 'string' || !s) return;
     _chargeRenderBudget(s.length * RAW_SGML_EXPANSION);
-    // htmlToSgml parses `<br>` as `<br/>`; a bare one would count as nesting.
-    const nodes = assertSecParseLimits(s.replace(/<br\s*\/?>/gi, '<br/>'));
-    _chargeRenderBudget(nodes * RAW_NODE_CHARS);
+    chargeMarkupNodes(s);
   };
   const rows = Array.isArray(block.table?.rows) ? block.table.rows : [];
   for (const row of rows) {
@@ -180,7 +184,12 @@ async function serializeRoom(ydoc) {
   // 2. .SEC file
   const blocks = _withRenderBudget(MAX_RENDER_SLOT_CHARS, MAX_RENDER_ROOM_CHARS, () => {
     const out = _yBlocksToArray(yOrder, yStore);
-    for (const b of out) boundTableRefStrings(b);
+    for (const b of out) {
+      boundTableRefStrings(b);
+      // Html slots were charged at their rendered length, but a run of
+      // `&amp;` still builds a DOM node per entity when htmlToSgml parses it.
+      if (typeof b.html === 'string' && b.html) chargeMarkupNodes(b.html);
+    }
     return out;
   });
   // Dual-package hazard: CJS require('yjs') and ESM import('yjs') may load
