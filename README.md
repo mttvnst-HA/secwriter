@@ -114,6 +114,7 @@ Copy `.env.example` to `.env.local` and edit. Common variables:
 | `SIM_COLLAB_ORIGIN` | `*` | CORS allowed origin |
 | `VITE_COLLAB_WS_URL` | `ws://127.0.0.1:1234/` | Client-side collab WebSocket URL |
 | `VITE_COLLAB_HTTP_URL` | `http://127.0.0.1:1234` | Client-side collab HTTP base URL |
+| `SIM_STATIC_HOST` | `127.0.0.1` | Listen address for the `npm start` static server (`server.js`). Loopback only by default; set `0.0.0.0` to expose it to other machines (e.g. in a container). Set it in the shell before `npm start`; `server.js` does not read `.env.local` |
 
 Frontend (`VITE_*`) variables must be set at build time — they are inlined into the JS bundle by Vite.
 
