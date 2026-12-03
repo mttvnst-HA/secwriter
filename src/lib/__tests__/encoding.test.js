@@ -111,4 +111,15 @@ describe('decodeWindows1252', () => {
   it('handles empty input', () => {
     expect(decodeWindows1252(new Uint8Array(0))).toBe('');
   });
+
+  it('decodes every byte value correctly across chunk boundaries', () => {
+    // 20,000 bytes spans several internal chunks; byte i is i % 256, so every
+    // value lands on both sides of a boundary. Compare with a per-byte decode.
+    const bytes = Uint8Array.from({ length: 20000 }, (_, i) => i % 256);
+    const got = decodeWindows1252(bytes);
+    expect(got.length).toBe(bytes.length);
+    let expected = '';
+    for (const b of bytes) expected += decodeWindows1252(new Uint8Array([b]));
+    expect(got).toBe(expected);
+  });
 });

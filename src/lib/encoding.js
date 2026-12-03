@@ -77,19 +77,26 @@ const WIN1252_EXTRAS_DECODE = Object.fromEntries(
  * it silently decodes the 0x80-0x9F band like latin1 (byte 0x97 -> U+0097 instead of
  * U+2014), which then re-encodes to '?'. This is the exact inverse of
  * encodeWindows1252, so upload->export round-trips byte-for-byte (issue #212).
+ *
+ * Builds the string in fixed-size chunks rather than one `+=` per byte: a
+ * per-byte append leaves a rope of one cons-string node per byte, which for an
+ * 8 MB upload costs hundreds of MB of heap before it is flattened.
  */
+const DECODE_CHUNK = 8192;
 export function decodeWindows1252(bytes) {
-  let out = '';
-  for (let i = 0; i < bytes.length; i++) {
-    const b = bytes[i];
-    if (b >= 0x80 && b <= 0x9F) {
+  const parts = [];
+  for (let start = 0; start < bytes.length; start += DECODE_CHUNK) {
+    const end = Math.min(start + DECODE_CHUNK, bytes.length);
+    const codes = new Uint16Array(end - start);
+    for (let i = start; i < end; i++) {
+      const b = bytes[i];
       // windows-1252 punctuation gap (0x81/0x8D/0x8F/0x90/0x9D are undefined —
       // pass them through as their C1 codepoint, matching the WHATWG decoder).
-      out += String.fromCodePoint(WIN1252_EXTRAS_DECODE[b] ?? b);
-    } else {
       // ASCII (0x00-0x7F) and Latin-1 supplement (0xA0-0xFF) are identity-mapped.
-      out += String.fromCodePoint(b);
+      // Every mapped codepoint is in the BMP, so one UTF-16 unit per byte.
+      codes[i - start] = b >= 0x80 && b <= 0x9F ? (WIN1252_EXTRAS_DECODE[b] ?? b) : b;
     }
+    parts.push(String.fromCharCode.apply(null, codes));
   }
-  return out;
+  return parts.join('');
 }
