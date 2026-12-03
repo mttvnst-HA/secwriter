@@ -20,6 +20,7 @@ let _readYMeta = null;
 let _readComments = null;
 let _withRenderBudget = null;
 let _chargeRenderBudget = null;
+let _withSgmlParseGuard = null;
 
 // Rendered-html budget for one store (chars). The largest UFGS block renders
 // to ~22K chars and the largest section to ~0.5M; over a cap the store fails
@@ -32,39 +33,80 @@ const MAX_RENDER_ROOM_CHARS = 32 * 1024 * 1024;
 // nest at most 17 deep.
 const MAX_SEC_NESTING_DEPTH = 64;
 
+// Most DOM nodes one htmlToSgml parse may build (the limit http-handler
+// applies to uploads), and all of one store's parses together. Stored html
+// costs more nodes than the SGML it came from (about 1.25 times across
+// reference/UFGS_M), so the store total allows twice the upload limit and a
+// real section the upload accepts still stores. The largest reference
+// section builds about 1,700 in one string and 48,000 in one store.
+const MAX_SEC_DOM_NODES = 200000;
+const MAX_STORE_DOM_NODES = 2 * MAX_SEC_DOM_NODES;
+
 /**
- * Reject markup whose elements nest deeper than MAX_SEC_NESTING_DEPTH
- * before it reaches the DOM. linkedom builds its tree with htmlparser2, whose
+ * Build the check serializeRoom runs on each string just before htmlToSgml
+ * parses it. It rejects markup whose elements nest deeper than
+ * MAX_SEC_NESTING_DEPTH, that would build more than MAX_SEC_DOM_NODES nodes,
+ * or that would push the store's total past MAX_STORE_DOM_NODES, before it
+ * reaches the DOM. linkedom builds its tree with htmlparser2, whose
  * open-element stack costs O(depth) per tag, so a deep chain is quadratic
- * before htmlToSgml runs; its recursive walker also needs the bound.
- * This pass uses the same tokenizer and options as linkedom's XML parse, so
- * its depth is the depth of the tree linkedom would build, and it aborts
- * as soon as the limit is crossed, keeping the stack (and the cost) bounded.
+ * before htmlToSgml runs; its recursive walker also needs the bound. linkedom
+ * also makes one node per element, attribute, comment and text callback
+ * (every decoded entity is its own Text node), so a flat flood of `&amp;` or
+ * `<x/>` costs one node per few bytes. This pass uses the same tokenizer and
+ * options as linkedom's XML parse, so its counts match the tree linkedom
+ * would build, and it aborts as soon as a limit is crossed, keeping the
+ * stack, the cost and the memory bounded. htmlToSgml rewrites each bare `&`
+ * to `&amp;`, which adds at most two text nodes, so every `&` is charged two
+ * nodes up front (as for uploads); that bounds the rewritten tree without
+ * building the rewritten string. A throw fails this room's store only.
  */
-function assertSecNestingDepth(xml) {
-  let depth = 0;
-  const tokenizer = new XmlTokenParser({
-    onopentag() {
-      if (++depth > MAX_SEC_NESTING_DEPTH) {
-        throw new Error(`elements nested more than ${MAX_SEC_NESTING_DEPTH} levels deep`);
-      }
-    },
-    onclosetag() { depth--; },
-  }, { lowerCaseAttributeNames: false, decodeEntities: true, xmlMode: true });
-  tokenizer.write(xml);
-  tokenizer.end();
+function createSgmlParseGuard() {
+  let storeNodes = 0;
+  let nodes = 0;
+  const count = (n = 1) => {
+    if ((nodes += n) > MAX_SEC_DOM_NODES) {
+      throw new Error(`markup would build more than ${MAX_SEC_DOM_NODES} DOM nodes`);
+    }
+    if ((storeNodes += n) > MAX_STORE_DOM_NODES) {
+      throw new Error(`store would build more than ${MAX_STORE_DOM_NODES} DOM nodes`);
+    }
+  };
+  return (html) => {
+    // htmlToSgml parses `<br>` as `<br/>`; a bare one would count as nesting.
+    const xml = html.replace(/<br\s*\/?>/gi, '<br/>');
+    nodes = 0;
+    let depth = -1; // the <root> wrapper is not nesting
+    for (let i = xml.indexOf('&'); i !== -1; i = xml.indexOf('&', i + 1)) count(2);
+    const tokenizer = new XmlTokenParser({
+      onopentag() {
+        count();
+        if (++depth > MAX_SEC_NESTING_DEPTH) {
+          throw new Error(`elements nested more than ${MAX_SEC_NESTING_DEPTH} levels deep`);
+        }
+      },
+      onclosetag() { depth--; },
+      onattribute() { count(); },
+      ontext() { count(); },
+      oncomment() { count(); },
+      oncdatastart() { count(); },
+      onprocessinginstruction() { count(); },
+    }, { lowerCaseAttributeNames: false, decodeEntities: true, xmlMode: true });
+    // Tokenize what htmlToSgml parses: the wrapper changes how a stray `<` reads.
+    tokenizer.write('<root>');
+    tokenizer.write(xml);
+    tokenizer.write('</root>');
+    tokenizer.end();
+  };
 }
 
 // Table cell text and ref org/rid/rtl can be raw peer strings (legacy JSON
 // `table`/`ref` slots, bare-string ref fields) that no renderer charged or
-// shaped, and htmlToSgml parses each one. Charge them to the render budget
-// and bound their nesting before serializeSEC sees them.
+// shaped. Charge them to the render budget before serializeSEC sees them;
+// the parse guard bounds their nesting and DOM size.
 function boundTableRefStrings(block) {
   const check = (s) => {
     if (typeof s !== 'string' || !s) return;
     _chargeRenderBudget(s.length);
-    // htmlToSgml parses `<br>` as `<br/>`; a bare one would count as nesting.
-    assertSecNestingDepth(s.replace(/<br\s*\/?>/gi, '<br/>'));
   };
   const rows = Array.isArray(block.table?.rows) ? block.table.rows : [];
   for (const row of rows) {
@@ -91,6 +133,7 @@ async function loadModules() {
   _withRenderBudget = deltaMod.withRenderBudget;
   _chargeRenderBudget = deltaMod.chargeRenderBudget;
   _serializeSEC = serMod.serializeSEC;
+  _withSgmlParseGuard = serMod.withSgmlParseGuard;
   _encodeWindows1252 = encMod.encodeWindows1252;
   _yBlocksToArray = collabMod.yBlocksToArray;
   _readYMeta = collabMod.readYMeta;
@@ -133,7 +176,7 @@ async function serializeRoom(ydoc) {
     if (b.html && typeof b.html !== 'string') b.html = String(b.html);
   }
   const meta = _readYMeta(yMeta);
-  const secXml = _serializeSEC(blocks, meta);
+  const secXml = _withSgmlParseGuard(createSgmlParseGuard(), () => _serializeSEC(blocks, meta));
   const secBytes = _encodeWindows1252(secXml);
 
   // 3. Comments sidecar
