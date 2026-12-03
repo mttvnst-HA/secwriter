@@ -836,6 +836,12 @@ export function yBlocksToArray(yOrder, yStore, fallbackFor) {
   return out;
 }
 
+/** Record in `removed` (id -> block) each block of `prev` that `next` drops. */
+export function rememberRemovedBlocks(removed, prev, next) {
+  const ids = new Set(next.map((b) => b.id));
+  for (const b of prev) if (!ids.has(b.id)) removed.set(b.id, b);
+}
+
 /**
  * Initial seed: push a plain block array into an empty room. Called when
  * a client opens a fresh (empty) room.

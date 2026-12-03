@@ -21,8 +21,9 @@ vi.mock('@hocuspocus/provider', () => ({
 }));
 
 const {
-  createCollabSession, applyBlocksToYDoc, readUnlessOverBudget, yBlocksToArray,
+  createCollabSession, applyBlocksToYDoc, readUnlessOverBudget, yBlocksToArray, rememberRemovedBlocks,
 } = await import('../collab.js');
+const { createSubstrateUndoManager } = await import('../substrate-protocol.js');
 const { MAX_TEXT_RUNS } = await import('../ytext-delta.js');
 
 function overBudgetText() {
@@ -132,6 +133,32 @@ describe('collab session with an over-budget block', () => {
     expect(out.map((b) => b.id)).toEqual(['a', 'big']);
     expect(out[0]).toMatchObject({ type: 'note', html: 'one' });
     expect(out[1]).toEqual({ id: 'big', type: 'note', html: 'last known' });
+    warn.mockRestore();
+  });
+
+  it('shows an over-budget block again after its delete is undone', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const ydoc = new Y.Doc();
+    const yOrder = ydoc.getArray('order');
+    const yStore = ydoc.getMap('store');
+    const before = [{ id: 'a', type: 'txt', html: 'one' }, { id: 'big', type: 'txt', html: 'last known' }];
+    applyBlocksToYDoc(ydoc, yOrder, yStore, before);
+    const um = createSubstrateUndoManager([yOrder, yStore]);
+
+    // App's out-of-room sync: delete `big`, remembering its last copy.
+    const removed = new Map();
+    const after = [before[0]];
+    rememberRemovedBlocks(removed, before, after);
+    applyBlocksToYDoc(ydoc, yOrder, yStore, after);
+    um.undo();
+    // The restored text is over the budget. (Set after the undo: Yjs takes
+    // tens of seconds to undo the delete of a run-cap text.)
+    yStore.get('big').set('html', overBudgetText());
+
+    const byId = new Map(after.map((b) => [b.id, b]));
+    expect(yBlocksToArray(yOrder, yStore, (id) => byId.get(id)).map((b) => b.id)).toEqual(['a']);
+    const out = yBlocksToArray(yOrder, yStore, (id) => byId.get(id) || removed.get(id));
+    expect(out).toEqual([before[0], before[1]]);
     warn.mockRestore();
   });
 });

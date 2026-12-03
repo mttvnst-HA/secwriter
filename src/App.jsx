@@ -44,7 +44,7 @@ import * as Blocks from "./lib/blocks.js";
 import * as linting from "./lib/linting.js";
 import { encodeSidecar, decodeSidecar, decodeSidecarV2, projectDecoded, fingerprintBlock } from "./lib/lint-sidecar.js";
 import INITIAL_BLOCKS from "./data/sample-31-00-00.json";
-import { getRoomFromUrl, buildRoomUrl, stripRoomFromUrl, generateRoomId, DEFAULT_HTTP_URL, applyBlocksToYDoc, yBlocksToArray } from "./lib/collab.js";
+import { getRoomFromUrl, buildRoomUrl, stripRoomFromUrl, generateRoomId, DEFAULT_HTTP_URL, applyBlocksToYDoc, yBlocksToArray, rememberRemovedBlocks } from "./lib/collab.js";
 import { useCollabSession } from "./hooks/useCollabSession.js";
 import { useBlockActions } from "./hooks/useBlockActions.js";
 import { useFileSession } from "./hooks/useFileSession.js";
@@ -356,8 +356,14 @@ export default function SpecEditor() {
   // skip-html semantic (#22 sub-PR 1b) means existing yTexts stay intact;
   // brand-new ids get their html seeded from block.html. In-room mode uses
   // the existing useCollabSession publish-effect path and skips this.
+  // Last copies of blocks this sync removes, for undo rereads that restore a
+  // block over the text budget (yBlocksToArray). Cleared with the history.
+  const syncedBlocksRef = useRef([]);
+  const removedBlocksRef = useRef(new Map());
   useEffect(() => {
     if (inRoom) return;
+    rememberRemovedBlocks(removedBlocksRef.current, syncedBlocksRef.current, blocks);
+    syncedBlocksRef.current = blocks;
     applyBlocksToYDoc(localSubstrate.ydoc, localSubstrate.yOrder, localSubstrate.yStore, blocks);
   }, [blocks, inRoom, localSubstrate]);
 
@@ -1338,6 +1344,8 @@ export default function SpecEditor() {
     clearHistoryRef.current = () => {
       collab?.clearStack?.();
       localUndo.clearStack();
+      removedBlocksRef.current.clear();
+      syncedBlocksRef.current = [];
     };
   }, [collab, localUndo]);
 
@@ -1356,7 +1364,8 @@ export default function SpecEditor() {
     // A block over the text budget keeps its last known copy (yBlocksToArray).
     const resyncFromLocalSubstrate = () => {
       const prevById = new Map(blocksRef.current.map((b) => [b.id, b]));
-      setBlocksDirect(yBlocksToArray(localSubstrate.yOrder, localSubstrate.yStore, (id) => prevById.get(id)));
+      setBlocksDirect(yBlocksToArray(localSubstrate.yOrder, localSubstrate.yStore,
+        (id) => prevById.get(id) || removedBlocksRef.current.get(id)));
     };
     const handler = (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) {
