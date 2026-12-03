@@ -98,6 +98,38 @@ describe('Hocuspocus relay — WS-level security', () => {
     }
   });
 
+  it('refuses updates that would grow a live doc past MAX_DOC_BYTES, across many frames', { timeout: 60000 }, async () => {
+    const { MAX_DOC_BYTES, MAX_WS_MESSAGE_BYTES } = require_('../collab-server.cjs');
+    const storage = { readRoom: async () => null, writeRoom: async () => {}, readAcl: async () => null };
+    const { srv, url } = await boot({ storage, useHocuspocus: true, migrationCoordinator: null });
+    const doc = new Y.Doc();
+    const notices = [];
+    const prov = new HocuspocusProvider({ url, name: '_public/bigroom', document: doc, WebSocketPolyfill: WS, onStateless: ({ payload }) => notices.push(payload) });
+    try {
+      await waitFor(() => prov.synced, 4000);
+      const chunk = 'x'.repeat(1024 * 1024); // each frame far below maxPayload
+      assert.ok(chunk.length * 2 < MAX_WS_MESSAGE_BYTES);
+      const text = doc.getText('t');
+      for (let i = 0; i < 12; i++) {
+        text.insert(text.length, chunk);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      await waitFor(() => notices.length > 0, 10000);
+      assert.strictEqual(JSON.parse(notices[0]).type, 'doc-size-limit');
+      // Later frames on the same socket are dropped too.
+      text.insert(0, 'late');
+      await new Promise((r) => setTimeout(r, 300));
+      const live = srv.hocuspocus.documents.get('_public/bigroom');
+      const liveBytes = Y.encodeStateAsUpdate(live).byteLength;
+      assert.ok(liveBytes <= MAX_DOC_BYTES, `live doc ${liveBytes} > cap ${MAX_DOC_BYTES}`);
+      assert.ok(liveBytes > MAX_DOC_BYTES / 2, 'updates under the cap were applied');
+      assert.ok(!live.getText('t').toString().startsWith('late'));
+    } finally {
+      prov.destroy(); doc.destroy();
+      srv.cleanup?.(); srv.httpServer.close();
+    }
+  });
+
   // ── Test 2 — revocation parity: re-auth on every FRESH connect ────────────
   it('re-authenticates on every fresh connect — revoked owner rejected on reconnect', async () => {
     // Mutable ACL store so a mid-test mutation is visible to the NEXT connect.

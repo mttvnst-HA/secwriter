@@ -369,6 +369,97 @@ function createCollabServer(config) {
     const onAuthenticate = buildOnAuthenticate({ authProvider, storage });
     const database = new SecWriterDatabase({ storage, roomHealth, maxDocBytes: MAX_DOC_BYTES, log });
 
+    // Live-doc size cap. maxPayload bounds one frame, but many frames could
+    // still grow the in-memory Y.Doc without limit (the flush check only stops
+    // persisting it). beforeSync runs before Hocuspocus merges a sync step 2 /
+    // update, so the cap is enforced here. `bytes` is an upper bound on the
+    // doc's encoded size: an exact encode, plus a worst-case growth bound for
+    // each admitted update. An applied update can grow the encoded doc by more
+    // than its own length (a struct whose origin lands mid-item, or a delete
+    // range over live content, splits items), so the bound charges those
+    // splits (a sync step 2 resends the whole delete set; ranges already
+    // deleted here change nothing and cost nothing). When the
+    // bound would pass the cap the doc is re-encoded exactly, at most once per
+    // REMEASURE_MS, so frames cannot force a full encode each; a server-side
+    // write (upload, meta PATCH) is not counted, so it forces a re-encode. A
+    // refused update is neither merged nor broadcast: the connection is
+    // switched to read-only, which takes Hocuspocus's viewer path (drop +
+    // syncStatus false) for it and every later frame, and the client is told
+    // by a stateless message.
+    const SPLIT_BYTES = 32; // one split item: info, origin + right-origin ids, length
+    const DS_RANGE_BYTES = 16; // one new range in the doc's own delete set
+    const REMEASURE_MS = 1000;
+    const docSizes = new WeakMap();
+    const measure = (st, document) => {
+      st.bytes = Y.encodeStateAsUpdate(document).byteLength;
+      st.measuredAt = Date.now();
+      st.stale = false;
+    };
+    const growthBound = (update, document) => {
+      const { structs, ds } = Y.decodeUpdate(update);
+      const own = new Map();
+      for (const s of structs) {
+        const a = own.get(s.id.client);
+        if (a) a.push(s); else own.set(s.id.client, [s]);
+      }
+      // Must the item holding `id` split so `id` ends it (end) or starts it?
+      // The doc's structs win (Yjs ignores resent ones); unknown ids, and ids
+      // in a Skip gap, are assumed to split.
+      const splits = (id, end) => {
+        const ss = id.clock < Y.getState(document.store, id.client)
+          ? document.store.clients.get(id.client) : own.get(id.client);
+        try {
+          const s = ss[Y.findIndexSS(ss, id.clock)];
+          return s instanceof Y.Skip || id.clock !== (end ? s.id.clock + s.length - 1 : s.id.clock);
+        } catch {
+          return true;
+        }
+      };
+      let growth = update.byteLength;
+      for (const s of structs) {
+        if (s.origin && splits(s.origin, true)) growth += SPLIT_BYTES;
+        if (s.rightOrigin && splits(s.rightOrigin, false)) growth += SPLIT_BYTES;
+      }
+      for (const [client, ranges] of ds.clients) {
+        const ss = document.store.clients.get(client);
+        const known = ss ? Y.getState(document.store, client) : 0;
+        for (const { clock, len } of ranges) {
+          let live = clock + len > known; // pending: applied later, charge it
+          // Same walk Yjs does when it applies this range.
+          for (let i = live ? 0 : Y.findIndexSS(ss, clock); !live && i < ss.length && ss[i].id.clock < clock + len; i++) {
+            if (!ss[i].deleted) live = true;
+          }
+          if (live) growth += DS_RANGE_BYTES + 2 * SPLIT_BYTES;
+        }
+      }
+      return growth;
+    };
+    const beforeSync = async ({ document, documentName, connection, type, payload }) => {
+      // 1 = sync step 2, 2 = update (y-protocols); step 1 carries no content.
+      if ((type !== 1 && type !== 2) || !connection || connection.readOnly) return;
+      let st = docSizes.get(document);
+      if (!st) {
+        st = {};
+        measure(st, document);
+        document.on('update', (_u, origin) => {
+          if (!origin || origin.source !== 'connection') st.stale = true;
+        });
+        docSizes.set(document, st);
+      }
+      let growth;
+      try { growth = growthBound(payload, document); } catch { growth = Infinity; }
+      if (st.stale || (st.bytes + growth > MAX_DOC_BYTES && Date.now() - st.measuredAt >= REMEASURE_MS)) {
+        measure(st, document);
+      }
+      if (st.bytes + growth <= MAX_DOC_BYTES) {
+        st.bytes += growth;
+        return;
+      }
+      connection.readOnly = true;
+      log.warn('doc.size-refused', { roomId: documentName, bytes: st.bytes, update: payload.byteLength, cap: MAX_DOC_BYTES });
+      try { connection.sendStateless(JSON.stringify({ type: 'doc-size-limit', cap: MAX_DOC_BYTES })); } catch { /* socket gone */ }
+    };
+
     const onLoadDocument = async ({ documentName, document }) => {
       // documentName is the validated canonical key — onAuthenticate already
       // rejected any non-canonical/cross-tenant name BEFORE this runs (§3/§6).
@@ -434,6 +525,7 @@ function createCollabServer(config) {
       name: 'secwriter',
       quiet: true,
       onLoadDocument,
+      beforeSync,
       async onAuthenticate(data) {
         try {
           const ctx = await onAuthenticate(data);

@@ -114,7 +114,9 @@ class SecWriterDatabase extends Database {
       const snapshot = Y.encodeStateAsUpdate(document);
       if (snapshot.byteLength > this.maxDocBytes) {
         this.log.warn('flush.refused', { roomId: documentName, bytes: snapshot.byteLength, cap: this.maxDocBytes });
-        return false;
+        // Throw into the catch so the refusal counts in persistFailures and
+        // the room shows on /health instead of silently not persisting.
+        throw new Error(`document exceeds ${this.maxDocBytes} byte cap`);
       }
       const serializeRoom = await this._getSerializeRoom();
       const artifacts = await serializeRoom(document);
