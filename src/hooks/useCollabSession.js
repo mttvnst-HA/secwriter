@@ -408,6 +408,18 @@ export function useCollabSession({
       onAuthScope: (scope) => {
         onAuthScopeRef.current?.(scope);
       },
+      onServerSizeLimit: ({ cap }) => {
+        // The server sends this once per connection, then drops that
+        // connection's edits until it reconnects.
+        pushToastRef.current?.({
+          kind: 'error',
+          title: 'Document too large to sync',
+          body: `This room has reached the ${(cap / (1024 * 1024)).toFixed(0)} MB server limit, ` +
+                `so your recent edits are not being saved or shared with other users. ` +
+                `Reload the page to reconnect, then remove some content before adding more.`,
+          ttl: 0, // sticky: user dismisses manually
+        });
+      },
     });
 
     sessionRef.current = session;

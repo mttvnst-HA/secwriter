@@ -190,3 +190,45 @@ describe('Gate A2: client re-seed guard holds across two mounts', () => {
     session2.destroy();
   }, 15000);
 });
+
+describe('Relay live-doc size cap reaches the client', () => {
+  let srv3;
+  afterEach(() => { try { srv3?.cleanup?.(); srv3?.httpServer?.close(); } catch {} });
+
+  it('a refused update calls onServerSizeLimit with the cap', async () => {
+    srv3 = createCollabServer({
+      storage: stubStorage,
+      useHocuspocus: true,
+      authProvider: { requiresAuth: false, validateToken: async () => null },
+      migrationCoordinator: null,
+    });
+    await new Promise(r => srv3.httpServer.listen(0, '127.0.0.1', r));
+    const wsUrl = `ws://127.0.0.1:${srv3.httpServer.address().port}`;
+    let synced = false;
+    let notice = null;
+    const session = createCollabSession({
+      room: '_public/size-cap',
+      wsUrl,
+      wsPolyfill: WS,
+      identity: { id: 'u1', name: 'U1', color: '#f00' },
+      initialBlocks: [],
+      onRemoteBlocks: (_b, meta) => { if (meta?.initial) synced = true; },
+      onRemoteMeta: () => {},
+      onRemoteTc: () => {},
+      onRemoteComments: () => {},
+      onRemoteLint: () => {},
+      onRemoteLintIgnored: () => {},
+      onRemoteLintMutedNlp: () => {},
+      onPresenceChange: () => {},
+      onStatusChange: () => {},
+      onServerSizeLimit: (n) => { notice = n; },
+    });
+    await waitFor(() => synced);
+    // One update larger than the 8 MB cap but under the 16 MiB frame limit.
+    session.ydoc.getText('big').insert(0, 'x'.repeat(9 * 1024 * 1024));
+    await waitFor(() => notice !== null, 10000);
+    expect(notice).toEqual({ cap: 8 * 1024 * 1024 });
+    expect(srv3.hocuspocus.documents.get('_public/size-cap').getText('big').length).toBe(0);
+    session.destroy();
+  }, 30000);
+});
