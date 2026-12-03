@@ -15,6 +15,7 @@
 const { seedRoomFromBlocks } = require('./room-serializer.cjs');
 const { migrateRoom, exceedsMigrationLimits } = require('./migrate-pm-substrate.cjs');
 const { log } = require('./logger.cjs');
+const net = require('node:net');
 const { Parser: XmlTokenParser } = require('htmlparser2');
 const { sanitize, PUBLIC_TENANT, buildCompositeDocName } = require('./storage-shared.cjs');
 // Browser origins allowed when SIM_COLLAB_ORIGIN is unset: the app's own local
@@ -30,6 +31,23 @@ function isOriginAllowed(allowedOrigin, origin) {
   if (origin === undefined) return true;
   const list = String(allowedOrigin).split(',').map((s) => s.trim());
   return list.includes('*') || list.includes(origin);
+}
+
+// DNS-rebinding guard for auth=none. A rebound page is same-origin with the
+// server, so CORS and the Origin check never see it, but its Host header
+// carries the attacker's DNS name. Allowed: IP literals and localhost (a
+// rebinding attack needs a DNS name), hostnames from the origin allow-list,
+// and `allowedHosts` (comma-separated, `*` = any). Skipped when `*` origins
+// are allowed, since any website can already read the server then.
+function isHostAllowed(allowedOrigin, allowedHosts, host) {
+  if (host === undefined || isOriginAllowed(allowedOrigin, '*')) return true;
+  const name = host.toLowerCase().replace(/:\d*$/, '').replace(/^\[(.*)\]$/, '$1').replace(/\.$/, '');
+  if (net.isIP(name) || name === 'localhost') return true;
+  const hosts = String(allowedHosts).split(',').map((s) => s.trim().toLowerCase());
+  if (hosts.includes('*') || hosts.includes(name)) return true;
+  return String(allowedOrigin).split(',').some((o) => {
+    try { return new URL(o.trim()).hostname === name; } catch { return false; }
+  });
 }
 
 const { authorize, checkPrincipal, roleOf, ACTION, GRANTABLE_ROLES,
@@ -113,7 +131,7 @@ function assertSecParseLimits(xml) {
  *   alone — same behavior those harnesses relied on before the seam existed.
  * @param {number} deps.maxDocBytes
  */
-function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactionally, revokeLiveSessions, withAclLock, maxDocBytes, authProvider, allowedOrigin = DEFAULT_ALLOWED_ORIGIN, getActiveUsers, rateLimiter, roomHealth }) {
+function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactionally, revokeLiveSessions, withAclLock, maxDocBytes, authProvider, allowedOrigin = DEFAULT_ALLOWED_ORIGIN, allowedHosts = '', getActiveUsers, rateLimiter, roomHealth }) {
   // Parse rate limit config once at handler creation, not per-request
   const HTTP_READ_RATE = Number(process.env.SIM_RATE_LIMIT_HTTP_READ_PER_MIN || 60);
   const HTTP_WRITE_RATE = Number(process.env.SIM_RATE_LIMIT_HTTP_WRITE_PER_MIN || 20);
@@ -266,6 +284,11 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
   }
 
   const handleRequest = async (req, res) => {
+    if (!authProvider?.requiresAuth && !isHostAllowed(allowedOrigin, allowedHosts, req.headers.host)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('Host not allowed');
+      return;
+    }
     // CORS: allow-list from SIM_COLLAB_ORIGIN (default: local frontends).
     // A disallowed Origin is refused outright, not just left without CORS
     // headers: "simple" cross-site POSTs (e.g. /upload) execute server-side

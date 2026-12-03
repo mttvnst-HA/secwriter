@@ -91,6 +91,7 @@ function createCollabServer(config) {
     rateLimiter = createRateLimiter(),
     host = '127.0.0.1',
     allowedOrigin = DEFAULT_ALLOWED_ORIGIN,
+    allowedHosts = process.env.SIM_COLLAB_ALLOWED_HOSTS || '',
     wsRatePerMin = Number(process.env.SIM_RATE_LIMIT_WS_PER_MIN || 10),
     // Sub-PR 1d (#47, ADR-0006): server-side broker that converts v1 rooms
     // (Y.Text-backed html slots) to v2 (Y.XmlFragment) inside onLoadDocument,
@@ -355,6 +356,7 @@ function createCollabServer(config) {
       maxDocBytes: MAX_DOC_BYTES,
       authProvider,
       allowedOrigin,
+      allowedHosts,
       getActiveUsers,
       rateLimiter,
       roomHealth,
