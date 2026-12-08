@@ -6,11 +6,15 @@ on:
   pull_request:
     branches: [main]
 
-# One in-flight run per ref. On pull requests a newer push supersedes the
-# previous run (cancel-in-progress); on main every push keeps its own run so
-# the branch history stays fully covered.
+# On pull requests: one in-flight run per ref, and a newer push supersedes
+# the previous run (cancel-in-progress). On main: one group per commit SHA,
+# so every push keeps its own run. Grouping main by ref does NOT do that —
+# a concurrency group holds at most one PENDING run, so a third push
+# cancels the queued second one even with cancel-in-progress false. The
+# ruleset does not require PR branches to be up to date, so the main run is
+# the only test of the real merged tree and must not be dropped.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Every third-party action is pinned to a full commit SHA (tag in the
@@ -215,8 +219,12 @@ jobs:
       # Traces (on first retry), screenshots (on failure) and the HTML
       # report — see playwright.config.js `use`/`reporter`. Without this a
       # CI-only failure leaves nothing but the assertion line in the job log.
-      - name: Upload Playwright traces + report (on failure)
-        if: failure()
+      # Runs on success too (`!cancelled()`, not `failure()`): a test that
+      # fails then passes on its retry leaves the job green, and its trace
+      # is the only record of the flake. The report lists such tests as
+      # "flaky".
+      - name: Upload Playwright traces + report
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-results-${{ github.run_id }}

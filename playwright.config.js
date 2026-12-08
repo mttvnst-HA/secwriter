@@ -14,7 +14,8 @@ export default defineConfig({
     // Diagnostics for CI-only failures. `on-first-retry` keeps the happy
     // path free of trace overhead (retries is 1 on CI, 0 locally, so the
     // trace only ever records on a CI retry). ci.yml uploads test-results/
-    // and playwright-report/ as a job artifact when the job fails.
+    // and playwright-report/ as a job artifact on every non-cancelled run,
+    // so a flake that passed on retry still leaves its trace.
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
   },
