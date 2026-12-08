@@ -426,12 +426,11 @@ test.describe('Backspace on empty block', () => {
   });
 
   test('Backspace on an empty new block deletes it', async ({ page }) => {
-    const txt = page.locator(blockSel('n24'));
-    await txt.click();
-    await page.keyboard.press('Enter');
-
-    const focused = page.locator('[data-block-id]:focus');
-    await expect(focused).toBeVisible({ timeout: 3000 });
+    // createFreshBlock, not `Enter` + `[data-block-id]:focus`: that locator
+    // matches the OLD block until the new block's PM view mounts and takes
+    // focus (#114), so Backspace could land in n24 and delete a character
+    // there instead of removing the new block.
+    await createFreshBlock(page);
 
     const afterEnter = await getBlockCount(page);
 
@@ -3811,14 +3810,17 @@ test.describe('right-click context menu', () => {
     const ins = page.locator(`${blockSel('n24')} ins.mark-add`);
     await ins.scrollIntoViewIfNeeded();
     await expect(ins).toBeVisible({ timeout: 3000 });
-    // Get the INS bounding box to compute exact click coordinates.
-    const insBox = await ins.boundingBox();
-    // Right-click the center of the INS element via page.mouse so we have
-    // precise control over the coordinates and can pass the same x/y to
-    // posAtCoords later.
-    await page.mouse.click(insBox.x + insBox.width / 2, insBox.y + insBox.height / 2, { button: 'right' });
     const menu = page.locator('[role="menu"]');
-    await expect(menu.getByRole('menuitem', { name: 'Accept change' })).toBeVisible({ timeout: 3000 });
+    // Right-click the center of the INS element via page.mouse so we have
+    // precise control over the coordinates. Retried as a unit: ContextMenu
+    // closes on any scroll event, so a scroll still settling after
+    // scrollIntoViewIfNeeded can dismiss the menu right after it opens.
+    // Re-reading the box each attempt also covers the element having moved.
+    await expect(async () => {
+      const insBox = await ins.boundingBox();
+      await page.mouse.click(insBox.x + insBox.width / 2, insBox.y + insBox.height / 2, { button: 'right' });
+      await expect(menu.getByRole('menuitem', { name: 'Accept change' })).toBeVisible({ timeout: 1000 });
+    }).toPass({ timeout: 6000 });
     // Dismiss and re-open: use a keyboard-only flow that avoids the posAtCoords
     // race. Close the menu, set the PM caret inside the mark, then right-click
     // via page.mouse at the known caret coords so posAtCoords maps reliably.

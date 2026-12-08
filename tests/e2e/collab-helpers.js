@@ -101,13 +101,18 @@ export const MINIMAL_SEC = `<?xml version="1.0" encoding="windows-1252"?><SEC><M
 
 /** Wait for the collab connection to establish and editor to be ready. */
 export async function waitForConnected(page) {
-  // Wait until at least one contenteditable block is visible and no
-  // "Connecting" text remains on the page. The ConnectionBanner renders
-  // null when connected, so once contenteditable exists and no banner
-  // text is present, we're good.
   await page.waitForSelector('[contenteditable]', { timeout: 20000 });
-  // Give Yjs a moment to complete the sync handshake
-  await page.waitForTimeout(1000);
+  // Wait for the real signal: the Hocuspocus provider has finished its sync
+  // handshake, which also means the server holds a live Y.Doc for the room.
+  // A contenteditable plus a fixed sleep is not that signal — the editor
+  // renders before the WebSocket connects, and `seedRoom` then gets a 409
+  // ("no active session") from the upload route. Callers must have an
+  // identity set (dismissIdentityModal) or the provider is never created.
+  await page.waitForFunction(
+    () => window.__collab?.provider?.isSynced === true,
+    null,
+    { timeout: 20000 },
+  );
 }
 
 /**
