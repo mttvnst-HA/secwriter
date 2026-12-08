@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { pickToastEdge } from '../lib/menu-placement.js';
 
 /**
  * Lightweight toast primitive — no dependencies, no portal.
@@ -12,7 +13,47 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
  * accent color: 'info' | 'success' | 'warn' | 'error'. Action buttons are
  * optional — pass `actions: [{ label, onClick }]` for "Copy link"-style
  * affordances that replace the previous alert() dialogs.
+ *
+ * Placement: the stack sits bottom-right, lifted clear of the status bar. If
+ * that slot would cover the caret or an open slash menu, the stack moves to
+ * the top-right of the editor area for as long as that is true — a toast
+ * must never sit on top of the line the user is typing on.
  */
+
+const EDGE_GAP = 12;
+const RIGHT_OFFSET = 24;
+const MAX_WIDTH = 400;
+
+/** Viewport rects the stack must not cover: the caret and any open menu. */
+function collectAvoidRects() {
+  const rects = [];
+  const active = document.activeElement;
+  const editing = active && (active.isContentEditable
+    || active.tagName === 'INPUT' || active.tagName === 'TEXTAREA');
+  if (editing) {
+    const sel = window.getSelection?.();
+    let r = null;
+    if (sel && sel.rangeCount && active.contains(sel.anchorNode)) {
+      r = sel.getRangeAt(0).getBoundingClientRect?.() ?? null;
+      // A collapsed range in an empty element reports an all-zero rect.
+      if (r && r.width === 0 && r.height === 0 && r.top === 0) r = null;
+    }
+    rects.push(r || active.getBoundingClientRect());
+  }
+  const menu = document.getElementById('sim-slash-listbox');
+  if (menu) rects.push(menu.getBoundingClientRect());
+  return rects;
+}
+
+function measureOffsets() {
+  const bar = document.querySelector('[data-sim-statusbar]');
+  const scroller = document.querySelector('[data-sim-editor-scroll]');
+  return {
+    bottom: (bar ? bar.getBoundingClientRect().height : 0) + EDGE_GAP,
+    top: (scroller ? Math.max(scroller.getBoundingClientRect().top, 0) : 0) + EDGE_GAP,
+  };
+}
+
 
 const KIND_ACCENT = {
   info: '#2563eb',
@@ -64,20 +105,60 @@ export function useToasts() {
 }
 
 export default function ToastStack({ toasts, onDismiss }) {
-  if (!toasts || toasts.length === 0) return null;
+  const stackRef = useRef(null);
+  const [layout, setLayout] = useState({ edge: 'bottom', top: EDGE_GAP, bottom: 24 });
+  const count = toasts ? toasts.length : 0;
+
+  // Re-evaluate the edge whenever the stack changes size and whenever the
+  // caret, scroll position or viewport moves while a toast is showing.
+  useLayoutEffect(() => {
+    if (count === 0) return undefined;
+    const update = () => {
+      const el = stackRef.current;
+      if (!el) return;
+      const box = el.getBoundingClientRect();
+      const offsets = measureOffsets();
+      const edge = pickToastEdge({
+        avoidRects: collectAvoidRects(),
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        stackWidth: box.width || MAX_WIDTH,
+        stackHeight: box.height,
+        rightOffset: RIGHT_OFFSET,
+        bottomOffset: offsets.bottom,
+      });
+      setLayout((prev) => (prev.edge === edge && prev.top === offsets.top && prev.bottom === offsets.bottom
+        ? prev
+        : { edge, top: offsets.top, bottom: offsets.bottom }));
+    };
+    update();
+    document.addEventListener('selectionchange', update);
+    window.addEventListener('resize', update);
+    window.addEventListener('scroll', update, { passive: true, capture: true });
+    return () => {
+      document.removeEventListener('selectionchange', update);
+      window.removeEventListener('resize', update);
+      window.removeEventListener('scroll', update, { capture: true });
+    };
+  }, [count]);
+
+  if (count === 0) return null;
   return (
     <div
+      ref={stackRef}
       role="status"
       aria-live="polite"
+      data-toast-edge={layout.edge}
       style={{
         position: 'fixed',
-        bottom: 24,
-        right: 24,
+        top: layout.edge === 'top' ? layout.top : undefined,
+        bottom: layout.edge === 'bottom' ? layout.bottom : undefined,
+        right: RIGHT_OFFSET,
         display: 'flex',
         flexDirection: 'column',
         gap: 8,
         zIndex: 10000,
-        maxWidth: 400,
+        maxWidth: MAX_WIDTH,
       }}
     >
       {toasts.map((t) => (

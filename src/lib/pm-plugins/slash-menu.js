@@ -72,6 +72,9 @@ export function slashMenuPlugin() {
           // Compared whitespace-insensitively: readLeadingText joins blocks
           // with "\n", so a doc of several empty paragraphs reads as "\n\n".
           if (!prev.open && text.trim() !== '/' && readLeadingText(oldState.doc).trim() !== '') return prev;
+          // 'noOpen' meta — the paste handler marks its insert so pasted
+          // text that happens to start with "/" is not treated as a trigger.
+          if (!prev.open && tr.getMeta(slashMenuPluginKey) === 'noOpen') return prev;
           return { open: true, filter, fromPos: 0 };
         }
         if (prev.open) return { ...initialState };

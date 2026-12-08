@@ -3,7 +3,9 @@
  *
  * Sub-PR 1e (#47, v2 plan). PM commands return true if they handled the key
  * (PM stops the event), false otherwise. The block-level concerns (create
- * new block on Enter, change OLI level on Tab, delete on Backspace-empty,
+ * new block on Enter, change OLI level on Tab (Tab is a no-op in other
+ * block types — it is consumed so focus never leaves the block), delete on
+ * Backspace-empty,
  * focus-prev/next on Arrow at boundary) are NOT PM-internal — they bubble
  * up to App via the callbacks supplied at plugin construction. The plugin
  * itself owns nothing; callbacks own the structural action.
@@ -79,24 +81,26 @@ export function blockKeymap(cb) {
       return true;
     },
     Tab(state, dispatch, view) {
-      if (cb.isSlashOpen?.()) return false;
+      if (cb.isSlashOpen?.()) return true;
       if (cb.getBlockType?.() === 'oli') {
         commit();
         cb.onChangeOliLevel?.(1);
         return true;
       }
-      // Default: let browser handle Tab focus (parity with legacy — no Tab
-      // capture for non-OLI blocks).
-      return false;
+      // Consume Tab in every other block. Letting the browser handle it
+      // moved focus to the next tabbable element (the following heading), so
+      // an engineer who pressed Tab to indent lost their caret and typed into
+      // the wrong block. A no-op is the least surprising outcome.
+      return true;
     },
     'Shift-Tab'(state, dispatch, view) {
-      if (cb.isSlashOpen?.()) return false;
+      if (cb.isSlashOpen?.()) return true;
       if (cb.getBlockType?.() === 'oli') {
         commit();
         cb.onChangeOliLevel?.(-1);
         return true;
       }
-      return false;
+      return true; // see Tab — never hand focus to the browser
     },
     Backspace(state) {
       if (cb.isEmpty?.()) {

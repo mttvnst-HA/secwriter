@@ -65,6 +65,11 @@ export function useBlockActions(deps) {
         dispatch((b) => Blocks.convertBlock(b, blockId, newType, { newId: newId ?? `new-${Date.now()}` })),
       convertBlockType: (blockId, newType) =>
         dispatch((b) => Blocks.convertBlockType(b, blockId, newType, { tcState: tcState() })),
+      // Paragraph → heading keeping the text. preFlush drains this block's
+      // 400ms PM onUpdate debounce first so the verb reads what the user
+      // just typed, not the pre-debounce html.
+      convertToHeading: (blockId) =>
+        dispatch((b) => Blocks.convertToHeading(b, blockId), { preFlush: { blockId } }),
       promote: (blockId) =>
         dispatch((b) => Blocks.promoteTitle(b, blockId)),
       demote: (blockId) =>

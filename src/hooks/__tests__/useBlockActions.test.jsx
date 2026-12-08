@@ -28,13 +28,13 @@ function makeDeps(overrides = {}) {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe('useBlockActions', () => {
-  it('exposes the full 22-action set with stable identity', () => {
+  it('exposes the full 23-action set with stable identity', () => {
     const { result, rerender } = renderHook(() => useBlockActions(makeDeps()));
     const keys = Object.keys(result.current).sort();
     expect(keys).toEqual([
       'acceptAllRevisions', 'acceptRevision', 'addReference', 'applyInlineFix',
       'changeOliLevel', 'complianceAcceptGroup', 'convertBlock', 'convertBlockType',
-      'convertToTitle', 'deleteBlock', 'demote', 'insertAfter', 'mergeBlockData',
+      'convertToHeading', 'convertToTitle', 'deleteBlock', 'demote', 'insertAfter', 'mergeBlockData',
       'promote', 'rejectAllRevisions', 'rejectRevision', 'removeOrphaned',
       'reorderSection', 'searchReplace', 'updateHtml', 'updateHtmlPmSync',
       'updateRefScalar',

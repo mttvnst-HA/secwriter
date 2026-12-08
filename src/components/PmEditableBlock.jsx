@@ -460,7 +460,10 @@ function PmEditableBlock({
         // without additional wiring here.
         event.preventDefault();
         const text = sanitizePasteText(event.clipboardData?.getData('text/plain') ?? '');
-        if (text) view.dispatch(view.state.tr.insertText(text));
+        // Pasted text is content, never a slash trigger: without the
+        // 'noOpen' meta, pasting "/see note" into an empty block opened the
+        // menu and Escape then deleted the block (and the paste with it).
+        if (text) view.dispatch(view.state.tr.insertText(text).setMeta(slashMenuPluginKey, 'noOpen'));
         return true;
       },
       handleDOMEvents: {
@@ -903,6 +906,16 @@ function PmEditableBlock({
     return computeSlashAnchorRect(viewRef.current, slashState.fromPos, containerRef.current);
   }, [slashState.open, slashState.fromPos]);
 
+  // The region the menu must stay inside: the editor's scroll area, so it
+  // never covers the toolbar above or slides under the status bar below.
+  const slashBoundsRect = useMemo(() => {
+    if (!slashState.open) return null;
+    const scroller = containerRef.current?.closest?.('[data-sim-editor-scroll]');
+    if (!scroller) return null;
+    const r = scroller.getBoundingClientRect();
+    return { top: r.top, bottom: r.bottom };
+  }, [slashState.open]);
+
   // ── Slash menu dismiss on mousedown outside the popup ────────────────────
   // Two exit paths handled here:
   //
@@ -1263,6 +1276,7 @@ function PmEditableBlock({
           onClose={handleSlashClose}
           onHoverChange={(idx) => setSlashState((s) => ({ ...s, selectedIdx: idx }))}
           anchorRect={slashAnchorRect}
+          boundsRect={slashBoundsRect}
         />
       )}
     </div>
