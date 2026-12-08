@@ -9,7 +9,9 @@
  * State shape: `{ open: boolean, filter: string, fromPos: number | null }`.
  *   open=true when the document text starts with `/` (the legacy heuristic;
  *   slash anywhere mid-paragraph is intentionally not a trigger so existing
- *   spec text containing slashes never opens the menu).
+ *   spec text containing slashes never opens the menu). The menu only OPENS
+ *   from an empty block (or when the whole content becomes just "/"): a "/"
+ *   prepended to existing text is ordinary typing, not a trigger.
  *
  * Exposure: subscribers register via `addSlashListener(view, fn)`. The
  * plugin's `view()` lifecycle calls every listener whenever state changes.
@@ -38,7 +40,7 @@ export function slashMenuPlugin() {
     key: slashMenuPluginKey,
     state: {
       init: () => ({ ...initialState }),
-      apply: (tr, prev, _oldState, newState) => {
+      apply: (tr, prev, oldState, newState) => {
         // forceClose meta — caller wants the menu closed without mutating the
         // doc (Escape, outside-click, click-inside-block dismiss paths). Without
         // this, callers can only "close" by removing the leading "/" character,
@@ -61,6 +63,15 @@ export function slashMenuPlugin() {
           // less here keeps the plugin's reference-equality fast path useful for
           // future subscribers.
           if (prev.open && prev.filter === filter && prev.fromPos === 0) return prev;
+          // Opening gate: only a slash typed into an EMPTY block (or one that
+          // replaces the whole content, leaving just "/") is a trigger. A "/"
+          // typed in front of existing text must not open the menu — the
+          // Escape / outside-click dismiss paths delete a block whose content
+          // is `/<filter>`, and a populated paragraph with a slash prepended
+          // looks exactly like that (it was deleted on Escape before this gate).
+          // Compared whitespace-insensitively: readLeadingText joins blocks
+          // with "\n", so a doc of several empty paragraphs reads as "\n\n".
+          if (!prev.open && text.trim() !== '/' && readLeadingText(oldState.doc).trim() !== '') return prev;
           return { open: true, filter, fromPos: 0 };
         }
         if (prev.open) return { ...initialState };

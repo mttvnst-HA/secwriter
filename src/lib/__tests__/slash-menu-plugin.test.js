@@ -47,6 +47,33 @@ describe('slash-menu plugin', () => {
     expect(s.open).toBe(false);
   });
 
+  it('does not open when "/" is typed in front of existing text', () => {
+    // Regression: the dismiss paths delete a block whose content is
+    // `/<filter>`. A populated paragraph with a slash prepended matched that
+    // shape, so Escape deleted the whole paragraph. The menu must not open.
+    let state = makeState('Subsurface soil boring logs are shown.');
+    state = state.apply(state.tr.insertText('/', 1));
+    expect(state.doc.textContent.startsWith('/')).toBe(true);
+    expect(getSlashMenuState(state).open).toBe(false);
+    // Further typing after the slash keeps it closed.
+    state = state.apply(state.tr.insertText('h', 2));
+    expect(getSlashMenuState(state).open).toBe(false);
+  });
+
+  it('opens when the whole content is replaced by "/"', () => {
+    let state = makeState('abc');
+    state = state.apply(state.tr.insertText('/', 1, 4));
+    expect(state.doc.textContent).toBe('/');
+    expect(getSlashMenuState(state).open).toBe(true);
+  });
+
+  it('stays open while the filter grows from an empty-block trigger', () => {
+    let state = makeState('/');
+    state = state.apply(state.tr.insertText('h', 2));
+    state = state.apply(state.tr.insertText('e', 3));
+    expect(getSlashMenuState(state)).toMatchObject({ open: true, filter: 'he' });
+  });
+
   it('closes when leading slash is removed', () => {
     let state = makeState('/heading');
     expect(getSlashMenuState(state).open).toBe(true);

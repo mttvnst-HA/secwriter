@@ -32,7 +32,7 @@ Pinned PM versions: `y-prosemirror` is held at 1.x (see [ADR-0006](docs/adr/0006
 
 ## Block Focus
 
-Focus routes through `src/lib/block-registry.js`: `focusBlockById(id, { atEnd })` looks up the imperative handle a mounted block registered on mount and either calls into its PM `EditorView` (PmEditableBlock dispatches `Selection.atEnd` / `atStart`) or its DOM `Range` placement (TitleBlock and other contentEditable hosts). Brand-new blocks (`block.isNew=true`) auto-focus from their own mount effect rather than through the registry, so App only falls back to `document.querySelector('[data-block-id="…"]')` when registration hasn't fired yet.
+Focus routes through `src/lib/block-registry.js`: `focusBlockById(id, { atEnd })` looks up the imperative handle a mounted `PmEditableBlock` registered on mount and calls into its PM `EditorView` (`Selection.atEnd` / `atStart`). `TitleBlock` does not register a handle, so title focus always goes through App's `fallbackToDom` (`document.querySelector('[data-block-id="…"]')` + `el.focus()` + a DOM `Range` anchored with `selectNodeContents(el)` — required even for an empty element, see the block-focus invariant in `.claude/rules/collab-substrate.md`). Brand-new PM blocks (`block.isNew=true`) auto-focus from their own mount effect rather than through the registry.
 
 ## Blocks Reducer Architecture
 

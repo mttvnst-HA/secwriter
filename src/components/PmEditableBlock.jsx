@@ -41,7 +41,8 @@
  *   5. Slash detection is a PM plugin watching transactions
  *      (`pm-plugins/slash-menu.js`, Q5). React `SlashMenu.jsx` is the popup,
  *      portal-mounted at `document.body` with `position: fixed` and anchored
- *      via `view.coordsAtPos(fromPos)` (the `computeSlashAnchorRect` helper
+ *      via `view.coordsAtPos(...)` at the first text position (the
+ *      `computeSlashAnchorRect` helper clamps the plugin's fromPos=0 and
  *      handles the fallback to the block's bounding box). PmEditableBlock
  *      owns the combobox ARIA wiring: the PM editor's contentEditable DOM
  *      gets `role=combobox` + `aria-controls` + `aria-activedescendant`
@@ -1271,7 +1272,12 @@ function PmEditableBlock({
 function computeSlashAnchorRect(view, fromPos, fallbackEl) {
   if (view && typeof fromPos === 'number') {
     try {
-      const coords = view.coordsAtPos(fromPos);
+      // The plugin reports fromPos=0, which is the doc boundary BEFORE the
+      // paragraph node — coordsAtPos there resolves to the block's top edge,
+      // so a menu placed "below" it covered the very line being typed. Clamp
+      // to the first text position so the rect is the slash's own line box.
+      const pos = Math.max(fromPos, Selection.atStart(view.state.doc).from);
+      const coords = view.coordsAtPos(pos);
       return { top: coords.top, bottom: coords.bottom, left: coords.left, right: coords.right };
     } catch {
       // PM view may not be in a consistent state — fall through to DOM bounds.

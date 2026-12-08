@@ -699,6 +699,62 @@ test.describe('Slash command menu', () => {
     await expect(focused).toBeVisible({ timeout: 3000 });
     await expect(focused).toHaveText('');
   });
+
+  test('converted Heading accepts typing without a click', async ({ page }) => {
+    // Regression: focusBlock's DOM fallback added an un-anchored Range for an
+    // EMPTY element, which pulled the selection out to the document root. The
+    // new heading kept DOM focus but had no caret, so typing did nothing
+    // until the user clicked into it.
+    await createFreshBlock(page);
+    await page.keyboard.type('/h');
+    await expect(page.getByText('Heading', { exact: true })).toBeVisible({ timeout: 3000 });
+    await page.keyboard.press('Enter');
+
+    const heading = page.locator('[data-tag="TTL"] [data-block-id]:focus');
+    await expect(heading).toBeVisible({ timeout: 3000 });
+    // Wait for the caret to land inside the heading (focusBlock runs on a
+    // setTimeout + rAF), then type.
+    await expect.poll(() => page.evaluate(() => {
+      const sel = window.getSelection();
+      const el = document.activeElement;
+      return !!(sel && sel.rangeCount && el && el.contains(sel.anchorNode));
+    }), { timeout: 3000 }).toBe(true);
+    await page.keyboard.type('Groundwater');
+    await expect(heading).toHaveText('Groundwater');
+  });
+
+  test('"/" typed before existing text does not open the menu or risk the block', async ({ page }) => {
+    // Regression: the menu opened ("No matches") over a populated paragraph
+    // and Escape then deleted the whole paragraph, because `/<paragraph>`
+    // matched the "block is just the slash trigger" dismiss heuristic.
+    const before = await getBlockCount(page);
+    await pmSetCaret(page, 'n24', 'start');
+    await page.keyboard.type('/');
+    await expect.poll(() => readBlockHtml(page, 'n24'), { timeout: 3000 }).toMatch(/^\//);
+    await expect(page.locator('#sim-slash-listbox')).toHaveCount(0);
+
+    await page.keyboard.press('Escape');
+    expect(await getBlockCount(page)).toBe(before);
+    await expect(page.locator(blockWrapperSel('n24'))).toHaveCount(1);
+  });
+
+  test('slash menu does not cover the line being typed', async ({ page }) => {
+    // Regression: the anchor was taken at PM position 0 (the doc boundary,
+    // i.e. the block's top edge), so a menu placed below it sat on top of the
+    // "/filter" text and the caret.
+    await createFreshBlock(page);
+    await page.keyboard.type('/h');
+    const menu = page.locator('#sim-slash-listbox');
+    await expect(menu).toBeVisible({ timeout: 3000 });
+
+    const rects = await page.evaluate(() => {
+      const m = document.getElementById('sim-slash-listbox').getBoundingClientRect();
+      const c = window.getSelection().getRangeAt(0).getBoundingClientRect();
+      return { menuTop: m.top, menuBottom: m.bottom, caretTop: c.top, caretBottom: c.bottom };
+    });
+    const clear = rects.menuTop >= rects.caretBottom || rects.menuBottom <= rects.caretTop;
+    expect(clear, JSON.stringify(rects)).toBe(true);
+  });
 });
 
 // ─── List Continuation & Exit ──────────────────────────────────────────────────
