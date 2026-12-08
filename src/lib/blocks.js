@@ -470,15 +470,77 @@ export function convertBlock(blocks, blockId, newType, { newId }) {
 // promoteTitle / demoteTitle — depth ±1, clamped 1..6. Returns null for
 // non-title blocks (no semantically valid promote/demote outside titles);
 // returns unchanged for at-bound titles (no-op).
+// ── Heading level changes (Tab / Shift+Tab on a title) ──────────────────────
+//
+// Both verbs move the heading TOGETHER WITH its sub-headings (the titles that
+// follow it at a greater depth, up to the next title at the same or a
+// shallower depth), like an outliner. Moving only the one title would leave
+// its children two levels below their new parent, which numbers as
+// "1.3.0.1" and serializes as a skipped SPT level.
+//
+// A heading may sit at most one level below the heading before it, so demote
+// is clamped to `prevTitleDepth + 1` (and to MAX_TITLE_DEPTH for the deepest
+// sub-heading). Pre-clamp, six Tabs on a heading under 1.3 produced
+// "1.3.0.0.0.0.1".
+
+export const MAX_TITLE_DEPTH = 6;
+
+function isPartTitle(block) {
+  return typeof block.html === 'string' && block.html.startsWith('PART ');
+}
+
+/** Depth of the nearest title before `idx` (a PART heading counts as 0). */
+function prevTitleDepth(blocks, idx) {
+  for (let i = idx - 1; i >= 0; i--) {
+    if (blocks[i].type === 'title') return isPartTitle(blocks[i]) ? 0 : blocks[i].depth;
+  }
+  return 0;
+}
+
+/** Indices of the sub-headings of the title at `idx` (exclusive of idx). */
+function subHeadingIndices(blocks, idx) {
+  const base = blocks[idx].depth;
+  const out = [];
+  for (let i = idx + 1; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (b.type !== 'title') continue;
+    if (isPartTitle(b) || b.depth <= base) break;
+    out.push(i);
+  }
+  return out;
+}
+
+/**
+ * Level limits for the title at `blockId`, for UI feedback:
+ * `{ canPromote, canDemote }`. Mirrors the verbs' own guards exactly.
+ */
+export function titleLevelLimits(blocks, blockId) {
+  const idx = blocks.findIndex(b => b.id === blockId);
+  if (idx < 0 || blocks[idx].type !== 'title') return { canPromote: false, canDemote: false };
+  const block = blocks[idx];
+  const subs = subHeadingIndices(blocks, idx);
+  const deepest = subs.reduce((m, i) => Math.max(m, blocks[i].depth), block.depth);
+  return {
+    canPromote: block.depth > 1,
+    canDemote: block.depth < prevTitleDepth(blocks, idx) + 1 && deepest < MAX_TITLE_DEPTH,
+  };
+}
+
+function shiftTitleSubtree(blocks, idx, delta) {
+  const next = blocks.slice();
+  for (const i of [idx, ...subHeadingIndices(blocks, idx)]) {
+    next[i] = { ...blocks[i], depth: blocks[i].depth + delta };
+  }
+  return next;
+}
+
 export function promoteTitle(blocks, blockId) {
   const idx = blocks.findIndex(b => b.id === blockId);
   if (idx < 0) return null;
   const block = blocks[idx];
   if (block.type !== 'title') return null;
-  if (block.depth <= 1) return unchanged(blocks);
-  const next = blocks.slice();
-  next[idx] = { ...block, depth: block.depth - 1 };
-  return withForceFrame(next);
+  if (!titleLevelLimits(blocks, blockId).canPromote) return unchanged(blocks);
+  return withForceFrame(shiftTitleSubtree(blocks, idx, -1));
 }
 
 export function demoteTitle(blocks, blockId) {
@@ -486,10 +548,8 @@ export function demoteTitle(blocks, blockId) {
   if (idx < 0) return null;
   const block = blocks[idx];
   if (block.type !== 'title') return null;
-  if (block.depth >= 6) return unchanged(blocks);
-  const next = blocks.slice();
-  next[idx] = { ...block, depth: block.depth + 1 };
-  return withForceFrame(next);
+  if (!titleLevelLimits(blocks, blockId).canDemote) return unchanged(blocks);
+  return withForceFrame(shiftTitleSubtree(blocks, idx, 1));
 }
 
 // reorderSectionVerb — wraps the pure reorderSection helper.
@@ -728,6 +788,53 @@ export function convertBlockType(blocks, blockId, newType, { tcState } = {}) {
   next[idx] = newBlock;
 
   return withForceFrame(next);
+}
+
+/**
+ * Plain text of a block's html, for a heading. Titles carry no inline marks
+ * (TitleBlock is a bare contentEditable span), so every tag is dropped;
+ * entities stay escaped because the result is still html. Tracked changes are
+ * resolved as accepted first — otherwise stripping the tags would resurrect
+ * text inside `<del class="mark-del">`.
+ */
+export function htmlToHeadingText(html) {
+  if (typeof html !== 'string' || !html) return '';
+  return acceptAllInline(html)
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]*>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * convertToHeading — turn a Family A block into a heading IN PLACE, keeping
+ * its text. Counterpart to convertToTitle, which is the slash-menu path and
+ * clears html because the block content there is only the "/filter" trigger.
+ *
+ * Same id (the component type changes PmEditableBlock → TitleBlock, so React
+ * remounts regardless). Depth is the nearest preceding title's depth — a
+ * sibling of the section the paragraph was in — or 1 directly under a PART.
+ * The stripped text is mirrored to the substrate so peers and the .SEC export
+ * (which read the Y.XmlFragment) don't keep the paragraph's inline marks.
+ */
+export function convertToHeading(blocks, blockId) {
+  const idx = blocks.findIndex(b => b.id === blockId);
+  if (idx < 0) return null;
+  const block = blocks[idx];
+  if (!FAMILY_A.has(block.type)) return null;
+  const html = htmlToHeadingText(block.html);
+  const depth = Math.max(1, prevTitleDepth(blocks, idx));
+  const next = blocks.slice();
+  next[idx] = withoutConvertedFrom({ ...block, type: 'title', depth, html, isNew: false });
+  return {
+    state: next,
+    effects: {
+      framing: { kind: 'newFrame' },
+      substrateWrites: [htmlWrite(blockId, html)],
+      flush: null,
+      focus: { kind: 'imperative', blockId, atEnd: true },
+    },
+  };
 }
 
 // ── Dispatcher ──────────────────────────────────────────────────────────────

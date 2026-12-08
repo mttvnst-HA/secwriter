@@ -323,10 +323,71 @@ describe('promoteTitle / demoteTitle', () => {
   });
 
   it('demoteTitle increases depth by 1, clamps at 6', () => {
-    const r = blocks.demoteTitle([b('t', 'title', '', { depth: 5 })], 't');
-    expect(r.state[0].depth).toBe(6);
-    const stay = blocks.demoteTitle([b('t', 'title', '', { depth: 6 })], 't');
-    expect(stay.state[0].depth).toBe(6);
+    const chain = (d) => [
+      ...[1, 2, 3, 4, 5].map((n) => b(`p${n}`, 'title', 'x', { depth: n })),
+      b('t', 'title', 'x', { depth: d }),
+    ];
+    const r = blocks.demoteTitle(chain(5), 't');
+    expect(r.state[5].depth).toBe(6);
+    const stay = blocks.demoteTitle(chain(6), 't');
+    expect(stay.state[5].depth).toBe(6);
+  });
+
+  it('demoteTitle cannot go more than one level below the previous heading', () => {
+    // Regression: six Tabs on a heading under 1.3 produced "1.3.0.0.0.0.1".
+    const arr = [b('a', 'title', 'A', { depth: 1 }), b('p', 'txt', 'x'), b('t', 'title', 'T', { depth: 1 })];
+    const once = blocks.demoteTitle(arr, 't');
+    expect(once.state[2].depth).toBe(2);
+    const twice = blocks.demoteTitle(once.state, 't');
+    expect(twice.state[2].depth).toBe(2);
+    expect(twice.effects.framing).toBeNull(); // unchanged — no undo frame
+    // First heading under a PART can only be level 1.
+    const underPart = [b('part', 'title', 'PART 1 GENERAL', { depth: 0 }), b('t', 'title', 'T', { depth: 1 })];
+    expect(blocks.demoteTitle(underPart, 't').state[1].depth).toBe(1);
+    expect(blocks.titleLevelLimits(underPart, 't')).toEqual({ canPromote: false, canDemote: false });
+    expect(blocks.titleLevelLimits(arr, 't')).toEqual({ canPromote: false, canDemote: true });
+  });
+
+  it('promote / demote move sub-headings with the heading', () => {
+    const arr = [
+      b('a', 'title', 'A', { depth: 1 }),
+      b('t', 'title', 'T', { depth: 2 }),
+      b('c1', 'title', 'C1', { depth: 3 }),
+      b('p', 'txt', 'x', { depth: 3 }),
+      b('c2', 'title', 'C2', { depth: 4 }),
+      b('s', 'title', 'S', { depth: 2 }), // sibling — ends the subtree
+      b('s1', 'title', 'S1', { depth: 3 }),
+    ];
+    const depths = (st) => st.filter((x) => x.type === 'title').map((x) => x.depth);
+    // Promoting only T would leave C1 two levels below it ("1.1.0.1").
+    expect(depths(blocks.promoteTitle(arr, 't').state)).toEqual([1, 1, 2, 3, 2, 3]);
+    expect(blocks.promoteTitle(arr, 't').state[3]).toBe(arr[3]); // non-titles untouched
+    // T is already one below A, so it cannot go deeper.
+    expect(blocks.demoteTitle(arr, 't').state).toBe(arr);
+    // S can: it follows C2 (depth 4). Its sub-heading S1 moves with it.
+    expect(depths(blocks.demoteTitle(arr, 's').state)).toEqual([1, 2, 3, 4, 3, 4]);
+    // Blocked when the deepest sub-heading is already at the limit.
+    const deep = [1, 2, 3, 4, 5].map((n) => b(`d${n}`, 'title', 'x', { depth: n }));
+    const atLimit = [...deep, b('t', 'title', 'T', { depth: 5 }), b('k', 'title', 'K', { depth: 6 })];
+    expect(blocks.demoteTitle(atLimit, 't').state).toBe(atLimit);
+  });
+
+  it('convertToHeading keeps the text, strips marks, and targets the section level', () => {
+    const arr = [
+      b('h', 'title', 'A', { depth: 2 }),
+      b('p', 'txt', 'Ground<b>water</b> <span class="mark-rid">ASTM&nbsp;D1</span><br>levels &amp; <del class="mark-del" data-author-id="u">old</del><ins class="mark-add">new</ins>', { isNew: true }),
+      b('t', 'table'),
+    ];
+    const r = blocks.convertToHeading(arr, 'p');
+    expect(r.state[1]).toMatchObject({ id: 'p', type: 'title', depth: 2, isNew: false });
+    expect(r.state[1].html).toBe('Groundwater ASTM&nbsp;D1 levels &amp; new');
+    expect(r.effects.substrateWrites).toEqual([{ blockId: 'p', html: r.state[1].html }]);
+    expect(r.effects.focus).toEqual({ kind: 'imperative', blockId: 'p', atEnd: true });
+    // No preceding heading → level 1. Non-Family-A and unknown ids → null.
+    expect(blocks.convertToHeading([b('p', 'note', 'x')], 'p').state[0].depth).toBe(1);
+    expect(blocks.convertToHeading(arr, 't')).toBeNull();
+    expect(blocks.convertToHeading(arr, 'h')).toBeNull();
+    expect(blocks.convertToHeading(arr, 'nope')).toBeNull();
   });
 
   it('returns null when not a title', () => {
@@ -600,6 +661,9 @@ describe('blocks API surface', () => {
       'convertBlock',
       'promoteTitle',
       'demoteTitle',
+      'titleLevelLimits',
+      'convertToHeading',
+      'htmlToHeadingText',
       'reorderSectionVerb',
       'acceptBlockRevision',
       'rejectBlockRevision',

@@ -67,6 +67,15 @@ describe('slash-menu plugin', () => {
     expect(getSlashMenuState(state).open).toBe(true);
   });
 
+  it("does not open for an insert tagged 'noOpen' (paste)", () => {
+    // Pasted text is content: "/see note 3" pasted into an empty block must
+    // not open the menu (Escape would then delete the block and the paste).
+    let state = EditorState.create({ schema, plugins: [slashMenuPlugin()] });
+    state = state.apply(state.tr.insertText('/see note 3', 1).setMeta(slashMenuPluginKey, 'noOpen'));
+    expect(state.doc.textContent).toBe('/see note 3');
+    expect(getSlashMenuState(state).open).toBe(false);
+  });
+
   it('stays open while the filter grows from an empty-block trigger', () => {
     let state = makeState('/');
     state = state.apply(state.tr.insertText('h', 2));

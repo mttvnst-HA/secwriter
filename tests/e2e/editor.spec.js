@@ -547,6 +547,138 @@ test.describe('Title promote/demote', () => {
   });
 });
 
+// ─── Heading conversion, Tab, and popup placement ─────────────────────────────
+
+test.describe('Heading conversion, Tab and popup placement', () => {
+  test.beforeEach(async ({ page }) => {
+    await page.goto('/');
+    await waitForApp(page);
+  });
+
+  const getBlock = (page, id) => page.evaluate((bid) => {
+    const b = window.__simEditorTestUtils.getBlock(bid);
+    return b ? { type: b.type, depth: b.depth, html: b.html } : null;
+  }, id);
+
+  test('Tab in a paragraph keeps the caret in that paragraph', async ({ page }) => {
+    // Regression: the keymap let the browser handle Tab in non-list blocks,
+    // which moved focus to the next heading — the caret left the paragraph.
+    await pmSetCaret(page, 'n24', 'end');
+    const before = await pmGetSelection(page, 'n24');
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Shift+Tab');
+    await expect(page.locator('[data-pm-editor="true"][data-block-id="n24"]')).toBeFocused();
+    expect(await pmGetSelection(page, 'n24')).toEqual(before);
+  });
+
+  test('Ctrl+Shift+M → Heading converts a paragraph and keeps its text', async ({ page }) => {
+    // Regression: there was no way to turn an EXISTING paragraph into a
+    // heading — the slash menu only converts an empty block and clears it.
+    const fresh = await createFreshBlock(page);
+    const id = await fresh.getAttribute('data-block-id');
+    await page.keyboard.type('Groundwater Observations');
+    const count = await getBlockCount(page);
+
+    await page.keyboard.press('Control+Shift+M');
+    await expect(page.locator('[role="dialog"][aria-label="Convert block type"]')).toBeVisible();
+    await page.keyboard.type('h');
+    await page.keyboard.press('Enter');
+
+    await expect.poll(() => getBlock(page, id), { timeout: 3000 })
+      .toMatchObject({ type: 'title', html: 'Groundwater Observations' });
+    expect(await getBlockCount(page)).toBe(count);
+    // Same id, now a heading, focused with the caret inside — typing appends.
+    const heading = page.locator('[data-tag="TTL"] ' + blockSel(id));
+    await expect(heading).toBeFocused({ timeout: 3000 });
+    await expect.poll(() => page.evaluate(() => {
+      const sel = window.getSelection();
+      return !!(sel && sel.rangeCount && document.activeElement.contains(sel.anchorNode));
+    }), { timeout: 3000 }).toBe(true);
+    await page.keyboard.type(' Log');
+    await expect(heading).toHaveText('Groundwater Observations Log');
+    // The sidebar outline picks the text up while typing, without a blur.
+    // (Asserted on App state, which feeds the outline. Previously a new
+    // heading's outline entry stayed blank until focus left it.)
+    await expect.poll(async () => (await getBlock(page, id)).html, { timeout: 3000 })
+      .toBe('Groundwater Observations Log');
+    await expect(heading).toBeFocused();
+  });
+
+  test('a heading cannot be demoted more than one level below the one above, and says so', async ({ page }) => {
+    // Regression: repeated Tab produced skipped levels ("1.3.0.0.0.0.1") and
+    // the key failed silently at the limits.
+    const title = page.locator(blockSel('n32')); // 1.2 DEFINITIONS, follows 1.1
+    await title.click();
+    expect((await getBlock(page, 'n32')).depth).toBe(1);
+
+    await page.keyboard.press('Shift+Tab'); // already top level
+    await expect(page.locator('#block-n32 [role="status"]')).toHaveText('Already at the top level');
+    expect((await getBlock(page, 'n32')).depth).toBe(1);
+
+    await page.keyboard.press('Tab'); // 1 → 2 (one below 1.1)
+    await expect.poll(async () => (await getBlock(page, 'n32')).depth).toBe(2);
+    for (let i = 0; i < 4; i++) await page.keyboard.press('Tab');
+    expect((await getBlock(page, 'n32')).depth).toBe(2);
+    await expect(page.locator('#block-n32 [role="status"]')).toContainText("Can't go deeper");
+    await expect(title).toBeFocused();
+  });
+
+  test('slash menu stays inside the editor area', async ({ page }) => {
+    // Regression: the 9-row menu ran under the status bar when opened
+    // downward and over the toolbar when flipped upward.
+    await createFreshBlock(page);
+    await page.keyboard.type('/');
+    await expect(page.locator('#sim-slash-listbox')).toBeVisible({ timeout: 3000 });
+    const r = await page.evaluate(() => {
+      const m = document.getElementById('sim-slash-listbox').getBoundingClientRect();
+      const area = document.querySelector('[data-sim-editor-scroll]').getBoundingClientRect();
+      const c = window.getSelection().getRangeAt(0).getBoundingClientRect();
+      return { menuTop: m.top, menuBottom: m.bottom, areaTop: area.top, areaBottom: area.bottom, caretTop: c.top, caretBottom: c.bottom };
+    });
+    expect(r.menuTop, JSON.stringify(r)).toBeGreaterThanOrEqual(r.areaTop);
+    expect(r.menuBottom, JSON.stringify(r)).toBeLessThanOrEqual(r.areaBottom);
+    expect(r.menuTop >= r.caretBottom || r.menuBottom <= r.caretTop, JSON.stringify(r)).toBe(true);
+    // Every option is still reachable by keyboard even when the list scrolls.
+    for (let i = 0; i < 8; i++) await page.keyboard.press('ArrowDown');
+    await expect(page.locator('#sim-slash-listbox [aria-selected="true"]')).toContainText('Page Break');
+    await expect(page.locator('#sim-slash-listbox [aria-selected="true"]')).toBeInViewport();
+  });
+
+  test('a toast never covers the caret or the status bar', async ({ page }) => {
+    // Narrow window: the 400px toast slot spans the whole text column, so a
+    // caret on the last visible line is guaranteed to be under it.
+    await page.setViewportSize({ width: 760, height: 620 });
+    await pmSetCaret(page, 'n24', 'end');
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-sim-editor-scroll]');
+      const el = document.querySelector('[data-pm-editor="true"][data-block-id="n24"]');
+      scroller.scrollTop += el.getBoundingClientRect().bottom - scroller.getBoundingClientRect().bottom + 4;
+    });
+    await pmSetCaret(page, 'n24', 'end');
+    await page.evaluate(() => window.__simEditorTestUtils.pushToast({
+      kind: 'info', title: 'Clipboard unavailable', ttl: 0,
+      // Long body so the toast reaches its full 400px width.
+      body: 'The browser blocked clipboard access for this page. Use Ctrl+C / Ctrl+V instead, or allow clipboard access in the site settings.',
+    }));
+
+    const stack = page.locator('[data-toast-edge]');
+    await expect(stack).toBeVisible();
+    const read = () => page.evaluate(() => {
+      const t = document.querySelector('[data-toast-edge]').getBoundingClientRect();
+      const c = window.getSelection().getRangeAt(0).getBoundingClientRect();
+      const bar = document.querySelector('[data-sim-statusbar]').getBoundingClientRect();
+      const hit = (a, b) => a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom;
+      return { edge: document.querySelector('[data-toast-edge]').dataset.toastEdge, coversCaret: hit(t, c), coversBar: hit(t, bar) };
+    });
+    await expect.poll(read, { timeout: 3000 }).toEqual({ edge: 'top', coversCaret: false, coversBar: false });
+
+    // Caret back near the top → the stack returns to the bottom, above the bar.
+    await page.evaluate(() => { document.querySelector('[data-sim-editor-scroll]').scrollTop = 0; });
+    await page.locator(blockSel('n20')).click();
+    await expect.poll(read, { timeout: 3000 }).toEqual({ edge: 'bottom', coversCaret: false, coversBar: false });
+  });
+});
+
 // ─── Slash Menu ────────────────────────────────────────────────────────────────
 
 test.describe('Slash command menu', () => {

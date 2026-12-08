@@ -13,6 +13,12 @@ const FAMILY_A_ENTRIES = [
   { type: 'lst', label: 'List Header', icon: '☰' },
 ];
 
+// Heading is offered alongside the Family A types but is NOT one of them:
+// App routes it to the convertToHeading verb (keeps the text, drops inline
+// marks, swaps PmEditableBlock for TitleBlock).
+const HEADING_ENTRY = { type: 'title', label: 'Heading', icon: 'H' };
+const PALETTE_ENTRIES = [HEADING_ENTRY, ...FAMILY_A_ENTRIES];
+
 // Verify FAMILY_A_ENTRIES aligns with the canonical set at import time.
 // This is a DEV-only guard; it does not affect runtime behavior.
 if (import.meta.env.DEV) {
@@ -42,7 +48,7 @@ export default function ConvertBlockPalette({ currentType, anchorRect, onConvert
   // Exclude the currentType, then filter by typed prefix.
   const items = useMemo(() => {
     const q = filter.toLowerCase();
-    return FAMILY_A_ENTRIES
+    return PALETTE_ENTRIES
       .filter(e => e.type !== currentType)
       .filter(e => !q || e.label.toLowerCase().startsWith(q));
   }, [filter, currentType]);

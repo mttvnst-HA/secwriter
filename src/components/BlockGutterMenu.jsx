@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { FAMILY_A } from '../lib/blocks.js';
 
-// Family A targets exposed in the convert menu. Note: `title` is NOT
-// included — title conversion is a separate flow (slash menu / delete +
-// recreate). The 4 entries shown are always "the OTHER family A types".
+// Targets exposed in the convert menu: Heading first, then "the OTHER
+// family A types". Heading is not a Family A flip — the parent routes
+// 'title' to the convertToHeading verb, which keeps the block's text.
 const FAMILY_A_LABELS = {
+  title: { label: 'Heading', icon: 'H' },
   txt: { label: 'Paragraph', icon: '¶' },
   note: { label: 'Designer Note', icon: '✉' },
   oli: { label: 'Ordered List', icon: 'a.' },
@@ -70,7 +71,7 @@ export default function BlockGutterMenu({ currentType, visible, onConvert, ancho
 
   if (!visible && !open) return null;
 
-  const targets = FAMILY_A_ORDER.filter(t => t !== currentType);
+  const targets = ['title', ...FAMILY_A_ORDER.filter(t => t !== currentType)];
 
   return (
     <div ref={ref} style={{ position: 'absolute', left: anchorLeft, top: 4, width: Math.abs(anchorLeft) + 4, zIndex: 12 }}>

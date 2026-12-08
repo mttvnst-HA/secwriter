@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { computePlacement, computeLeft } from "../lib/menu-placement.js";
+import { computePlacement, computeLeft, computeBoundedPlacement } from "../lib/menu-placement.js";
 export { computePlacement, computeLeft };
 
 export const SLASH_ITEMS = [
@@ -19,8 +19,12 @@ const HEADER_HEIGHT = 26;
 const ROW_HEIGHT = 50;
 const MENU_WIDTH = 280;
 const VIEWPORT_MARGIN = 8;
+// Cap the menu at ~6 rows. The full 9-row list is ~460px tall, which at
+// common window sizes ran under the status bar when opened downward and over
+// the toolbar (plus most of the preceding paragraph) when flipped upward.
+const MAX_MENU_HEIGHT = 320;
 
-export default function SlashMenu({ filter, selectedIdx, onSelect, onClose, onHoverChange, anchorRect, readOnly = false }) {
+export default function SlashMenu({ filter, selectedIdx, onSelect, onClose, onHoverChange, anchorRect, boundsRect = null, readOnly = false }) {
   // IMPORTANT: All hook calls happen unconditionally. Conditional render moves to
   // the END of the function, after all hooks. The parent gates the component's
   // mount with `slashAnchorRect && ...`, but anchorRect can transiently become null
@@ -28,7 +32,7 @@ export default function SlashMenu({ filter, selectedIdx, onSelect, onClose, onHo
   // Hooks happy across those transitions.
 
   const [resizeTick, setResizeTick] = useState(0);
-  const [placement, setPlacement] = useState({ top: 0, left: 0, maxHeight: null });
+  const [placement, setPlacement] = useState({ top: 0, bottom: null, left: 0, maxHeight: null });
   const menuRef = useRef(null);
   const activeItemRef = useRef(null);
 
@@ -72,9 +76,13 @@ export default function SlashMenu({ filter, selectedIdx, onSelect, onClose, onHo
   useLayoutEffect(() => {
     if (!anchorRect) return;
     const itemCount = Math.max(filtered.length, 1);
-    const menuHeight = HEADER_HEIGHT + itemCount * ROW_HEIGHT;
-    const p = computePlacement({
+    const menuHeight = Math.min(HEADER_HEIGHT + itemCount * ROW_HEIGHT, MAX_MENU_HEIGHT);
+    // Stay inside the editor's scroll area (boundsRect) when the parent
+    // supplies it; fall back to the viewport.
+    const p = computeBoundedPlacement({
       anchorRect,
+      boundsTop: Math.max(boundsRect?.top ?? 0, 0),
+      boundsBottom: Math.min(boundsRect?.bottom ?? window.innerHeight, window.innerHeight),
       viewportHeight: window.innerHeight,
       menuHeight,
       margin: VIEWPORT_MARGIN,
@@ -85,8 +93,8 @@ export default function SlashMenu({ filter, selectedIdx, onSelect, onClose, onHo
       viewportWidth: window.innerWidth,
       margin: VIEWPORT_MARGIN,
     });
-    setPlacement({ top: p.top, left, maxHeight: p.maxHeight });
-  }, [anchorRect, filtered.length, resizeTick]);
+    setPlacement({ top: p.top, bottom: p.bottom, left, maxHeight: p.maxHeight });
+  }, [anchorRect, boundsRect, filtered.length, resizeTick]);
 
   // Keep the keyboard-active item visible when scrolling internally.
   // Guard with ?.scrollIntoView?.() — jsdom doesn't implement scrollIntoView.
@@ -105,11 +113,14 @@ export default function SlashMenu({ filter, selectedIdx, onSelect, onClose, onHo
       aria-label="Insert block"
       style={{
         position: 'fixed',
-        top: placement.top,
+        // Exactly one of top / bottom is set: "above" is anchored by its
+        // bottom edge so the menu hugs the caret line whatever its height.
+        top: placement.top ?? undefined,
+        bottom: placement.bottom ?? undefined,
         left: placement.left,
         width: MENU_WIDTH,
         maxHeight: placement.maxHeight ?? undefined,
-        overflowY: placement.maxHeight ? 'auto' : 'visible',
+        overflowY: 'auto',
         // Sticky header occupies the top of the scroll container. Without
         // scrollPaddingTop, scrollIntoView({ block: 'nearest' }) places row 0
         // at scroll position 0 and the sticky header overlaps it. The browser

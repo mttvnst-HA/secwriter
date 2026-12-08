@@ -1,9 +1,30 @@
-import { useRef, useCallback, useEffect } from "react";
+import { useRef, useCallback, useEffect, useState } from "react";
 import { sanitizePasteText } from "../lib/paste-sanitize.js";
 import { NO_EXFIL_PROPS } from "../lib/no-exfil.js";
 
-function TitleBlock({ block, onFocus, isFocused, sectionNum, onUpdate, onPromote, onDemote, onEnterKey, onDelete, onFocusPrev, onFocusNext, readOnly }) {
+const LEVEL_HINT = "Tab/Shift+Tab to change level";
+const LIMIT_HINT_MS = 2500;
+// How long typing must pause before the text is committed to App state (the
+// sidebar outline and status bar read it from there). Same cadence as
+// PmEditableBlock's onUpdate debounce.
+const INPUT_COMMIT_MS = 400;
+
+function TitleBlock({ block, onFocus, isFocused, sectionNum, onUpdate, onPromote, onDemote, levelLimits, onEnterKey, onDelete, onFocusPrev, onFocusNext, readOnly }) {
   const ref = useRef(null);
+  // Shown in place of the level hint when Tab / Shift+Tab could not move the
+  // heading, so the key never fails silently.
+  const [limitHint, setLimitHint] = useState(null);
+  const limitTimerRef = useRef(null);
+  const inputTimerRef = useRef(null);
+  useEffect(() => () => {
+    clearTimeout(limitTimerRef.current);
+    clearTimeout(inputTimerRef.current);
+  }, []);
+  const flashLimit = useCallback((msg) => {
+    setLimitHint(msg);
+    clearTimeout(limitTimerRef.current);
+    limitTimerRef.current = setTimeout(() => setLimitHint(null), LIMIT_HINT_MS);
+  }, []);
   const isPart = block.html.startsWith("PART ");
   const depth = block.depth;
 
@@ -21,9 +42,11 @@ function TitleBlock({ block, onFocus, isFocused, sectionNum, onUpdate, onPromote
     if (e.key === "Tab") {
       e.preventDefault();
       if (e.shiftKey) {
-        onPromote(block.id);
+        if (levelLimits && !levelLimits.canPromote) flashLimit("Already at the top level");
+        else { setLimitHint(null); onPromote(block.id); }
       } else {
-        onDemote(block.id);
+        if (levelLimits && !levelLimits.canDemote) flashLimit("Can't go deeper than one level below the heading above");
+        else { setLimitHint(null); onDemote(block.id); }
       }
       return;
     }
@@ -71,9 +94,22 @@ function TitleBlock({ block, onFocus, isFocused, sectionNum, onUpdate, onPromote
       }
       return;
     }
-  }, [block.id, onUpdate, onPromote, onDemote, onEnterKey, onDelete, onFocusPrev, onFocusNext]);
+  }, [block.id, onUpdate, onPromote, onDemote, levelLimits, flashLimit, onEnterKey, onDelete, onFocusPrev, onFocusNext]);
+
+  // Commit while typing (debounced), not only on blur / Enter — otherwise the
+  // sidebar outline shows a blank entry for a new heading until focus leaves.
+  // The block.html → DOM sync effect above skips the focused element, so this
+  // never moves the caret.
+  const handleInput = useCallback(() => {
+    clearTimeout(inputTimerRef.current);
+    inputTimerRef.current = setTimeout(() => {
+      const el = ref.current;
+      if (el && el.innerHTML !== block.html) onUpdate(block.id, el.innerHTML);
+    }, INPUT_COMMIT_MS);
+  }, [block.id, block.html, onUpdate]);
 
   const handleBlur = useCallback(() => {
+    clearTimeout(inputTimerRef.current);
     if (ref.current && !isPart) {
       onUpdate(block.id, ref.current.innerHTML);
     }
@@ -136,20 +172,30 @@ function TitleBlock({ block, onFocus, isFocused, sectionNum, onUpdate, onPromote
           {...NO_EXFIL_PROPS}
           suppressContentEditableWarning
           onKeyDown={readOnly ? undefined : handleKeyDown}
+          onInput={readOnly ? undefined : handleInput}
           onPaste={readOnly ? undefined : handlePaste}
           onBlur={readOnly ? undefined : handleBlur}
           style={{ outline: "none", flex: 1, minWidth: 20, cursor: readOnly ? "not-allowed" : undefined }}
         />
       )}
       {isFocused && !isPart && (
-        <span style={{
-          fontSize: 10,
-          color: "#94a3b8",
-          whiteSpace: "nowrap",
-          userSelect: "none",
-          flexShrink: 0,
-        }}>
-          Tab/Shift+Tab to change level
+        <span
+          role={limitHint ? "status" : undefined}
+          style={{
+            fontSize: 10,
+            fontWeight: limitHint ? 600 : 400,
+            color: limitHint ? "#b45309" : "#94a3b8",
+            // The heading row is uppercase / letter-spaced at level 1; the
+            // hint is UI chrome, not heading text.
+            textTransform: "none",
+            letterSpacing: 0,
+            fontFamily: "system-ui, sans-serif",
+            whiteSpace: "nowrap",
+            userSelect: "none",
+            flexShrink: 0,
+          }}
+        >
+          {limitHint || LEVEL_HINT}
         </span>
       )}
     </div>

@@ -347,6 +347,16 @@ export default function SpecEditor() {
   useEffect(() => { lintingStateRef.current = lintingState; }, [lintingState]);
   const tree = useMemo(() => buildTree(blocks), [blocks]);
   const numberMap = useMemo(() => computeNumbering(blocks), [blocks]);
+  // Per-title { canPromote, canDemote } so TitleBlock can say WHY Tab /
+  // Shift+Tab did nothing instead of failing silently. Same guards as the
+  // promoteTitle / demoteTitle verbs.
+  const titleLimits = useMemo(() => {
+    const out = {};
+    for (const b of blocks) {
+      if (b.type === 'title') out[b.id] = Blocks.titleLevelLimits(blocks, b.id);
+    }
+    return out;
+  }, [blocks]);
   const oliLabels = useMemo(() => computeOliLabels(blocks), [blocks]);
 
   // Out-of-room: keep the local Y.Doc substrate's structure (yOrder + yMaps)
@@ -589,7 +599,10 @@ export default function SpecEditor() {
       // it un-anchored pulled the selection OUT of an empty heading: the
       // element kept DOM focus but had no caret, and typing did nothing.
       range.selectNodeContents(el);
-      range.collapse(atEnd);
+      // Range.collapse takes `toStart`, so it is the inverse of atEnd.
+      // (Passing atEnd straight through put the caret at the START of a
+      // heading whenever the end was requested.)
+      range.collapse(!atEnd);
       sel?.removeAllRanges();
       sel?.addRange(range);
     };
@@ -736,6 +749,11 @@ export default function SpecEditor() {
     if (!import.meta.env.DEV) return;
     if (typeof window === 'undefined') return;
     window.__simEditorTestUtils = {
+      // Raise a toast on demand — E2E coverage for toast placement (the
+      // stack must not cover the caret); real toasts need clipboard or
+      // collab failures to trigger.
+      pushToast: (toast) => toastPushRef.current?.(toast),
+      getBlock: (id) => blocksRef.current.find((x) => x.id === id) || null,
       getBlockHtml: (id) => {
         const b = blocksRef.current.find((x) => x.id === id);
         return b ? b.html : null;
@@ -933,7 +951,11 @@ export default function SpecEditor() {
   // this prop is passed to every PmEditableBlock instance.
   const handleConvertBlockType = useCallback((blockId, newType) => {
     revealConvertedNote(blockId, newType);
-    blockActions.convertBlockType(blockId, newType);
+    // 'title' is not a Family A flip (different component, plain-text html),
+    // so it has its own verb — which keeps the paragraph's text, unlike the
+    // slash-menu path that only ever converts an empty "/filter" block.
+    if (newType === 'title') blockActions.convertToHeading(blockId);
+    else blockActions.convertBlockType(blockId, newType);
     setLintingState((s) => linting.clearBlock(s, blockId));
     setOpenCommentId((id) => {
       if (!id) return id;
@@ -2454,6 +2476,7 @@ export default function SpecEditor() {
         <div
           ref={editorScrollRef}
           className="editor-scroll"
+          data-sim-editor-scroll=""
           style={{
             flex: 1,
             overflowY: "auto",
@@ -2557,6 +2580,7 @@ export default function SpecEditor() {
                   onUpdate={blockActions.updateHtml}
                   onPromote={blockActions.promote}
                   onDemote={blockActions.demote}
+                  levelLimits={titleLimits[block.id]}
                   onEnterKey={blockActions.insertAfter}
                   onDelete={handleDelete}
                   onFocusPrev={handleFocusPrev}
@@ -2924,7 +2948,7 @@ export default function SpecEditor() {
         </div>
 
         {/* Status Bar */}
-        <div style={{
+        <div data-sim-statusbar="" style={{
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
