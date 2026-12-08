@@ -584,10 +584,12 @@ export default function SpecEditor() {
       if (isPm) return;
       const range = document.createRange();
       const sel = window.getSelection();
-      if (el.childNodes.length > 0) {
-        range.selectNodeContents(el);
-        range.collapse(atEnd);
-      }
+      // Always anchor the range inside `el`, including when it is empty. A
+      // fresh `document.createRange()` points at the document root, so adding
+      // it un-anchored pulled the selection OUT of an empty heading: the
+      // element kept DOM focus but had no caret, and typing did nothing.
+      range.selectNodeContents(el);
+      range.collapse(atEnd);
       sel?.removeAllRanges();
       sel?.addRange(range);
     };
