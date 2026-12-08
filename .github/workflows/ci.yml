@@ -233,3 +233,54 @@ jobs:
             playwright-report/
           if-no-files-found: ignore
           retention-days: 7
+
+  # The same suite against a real production build: no React.StrictMode
+  # effect double-invoke and bundled chunks, i.e. what users actually run
+  # (.claude/rules/testing.md rule #12). NOT a required check — it is not
+  # in the main ruleset — so it is advisory until it has a track record.
+  e2e-tests-production:
+    name: Playwright E2E Tests (production build)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      # Same browser cache as the e2e-tests job.
+      - name: Playwright version
+        id: pw
+        shell: bash
+        run: echo "version=$(node -e "console.log(require('@playwright/test/package.json').version)")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        id: pw-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/AppData/Local/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ steps.pw.outputs.version }}
+
+      - name: Install Playwright browsers
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+
+      # E2E_BUILD=production makes playwright.config.js run `vite build` with
+      # VITE_E2E=1 and serve it via `vite preview` instead of the dev server.
+      - name: E2E tests (chromium, production build)
+        run: npx playwright test --project=chromium
+        env:
+          E2E_BUILD: production
+
+      - name: Upload Playwright traces + report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-results-production-${{ github.run_id }}
+          path: |
+            test-results/
+            playwright-report/
+          if-no-files-found: ignore
+          retention-days: 7

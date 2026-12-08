@@ -35,7 +35,8 @@
  *     success toast when the doc shrinks back under the cap. The latch
  *     lives behind the hook's surface — App neither knows nor cares.
  *   - Cursor broadcast on selectionchange.
- *   - DEV-only `window.__collab` exposure for browser-side debugging.
+ *   - `window.__collab` exposure (dev server / VITE_E2E build only) for
+ *     browser-side debugging and the collab E2E suite.
  *
  * Non-responsibilities (left to the caller):
  *   - React state for blocks/sectionMeta/tcState/commentsState (lives in App).
@@ -56,6 +57,7 @@ import {
 } from '../lib/collab.js';
 import { encodeSidecar, computeLiveFingerprints } from '../lib/lint-sidecar.js';
 import * as sc from '../lib/session-coordination.js';
+import { TEST_SEAMS_ENABLED } from '../lib/test-seams.js';
 
 /**
  * @typedef {Object} CollabSessionParams
@@ -424,10 +426,11 @@ export function useCollabSession({
 
     sessionRef.current = session;
 
-    // DEV-only: expose for browser devtools debugging. Gated on DEV so a
-    // production build does not ship a global that exposes ydoc + awareness
-    // state to any page script that gets past the CSP.
-    const EXPOSE_DEBUG = typeof import.meta !== 'undefined' && import.meta.env?.DEV;
+    // Expose for browser devtools debugging and the collab E2E suite. Gated
+    // (dev server or a VITE_E2E=1 build — see lib/test-seams.js) so an
+    // ordinary production build does not ship a global that exposes ydoc +
+    // awareness state to any page script that gets past the CSP.
+    const EXPOSE_DEBUG = TEST_SEAMS_ENABLED;
     if (EXPOSE_DEBUG && typeof window !== 'undefined') window.__collab = session;
 
     return () => {

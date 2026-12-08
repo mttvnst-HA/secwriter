@@ -61,6 +61,7 @@ import RemoteCursors from "./components/RemoteCursors.jsx";
 import ConnectionBanner from "./components/ConnectionBanner.jsx";
 import ToastStack, { useToasts } from "./components/Toast.jsx";
 import ConvertBlockPalette from "./components/ConvertBlockPalette.jsx";
+import { TEST_SEAMS_ENABLED } from "./lib/test-seams.js";
 
 const COLLAB_HTTP_URL = DEFAULT_HTTP_URL;
 
@@ -731,9 +732,10 @@ export default function SpecEditor() {
   // cycle, and reading `el.innerHTML` produces PM-wrapped shape (e.g.
   // `<p>text</p>` instead of `text`). These helpers route through App's normal
   // block update path so E2E tests work identically in both modes. Tests use
-  // them via `tests/e2e/pm-helpers.js`. Never exposed in production builds.
+  // them via `tests/e2e/pm-helpers.js`. Gated by TEST_SEAMS_ENABLED (dev server or a
+  // VITE_E2E=1 build) — never exposed in an ordinary production build.
   useEffect(() => {
-    if (!import.meta.env.DEV) return;
+    if (!TEST_SEAMS_ENABLED) return;
     if (typeof window === 'undefined') return;
     window.__simEditorTestUtils = {
       getBlockHtml: (id) => {

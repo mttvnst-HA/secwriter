@@ -5,6 +5,11 @@ import http from 'node:http';
 
 const COLLAB_HTTP = 'http://127.0.0.1:1234';
 
+/** App origin. Contexts from `browser.newContext()` do not inherit the
+ *  config's baseURL, so collab tests navigate with an absolute URL. Must
+ *  match playwright.config.js (E2E_PORT, default 5173). */
+export const APP_URL = `http://localhost:${process.env.E2E_PORT || 5173}`;
+
 /** POST /rooms to create a room. Returns room id. */
 export async function createRoom(name) {
   return new Promise((resolve, reject) => {
@@ -54,7 +59,7 @@ export async function deleteRoom(name) {
  */
 export async function joinRoom(context, roomName) {
   const page = await context.newPage();
-  await page.goto(`http://localhost:5173/?room=${roomName}`);
+  await page.goto(`${APP_URL}/?room=${roomName}`);
   // Wait for either the identity modal input or the editor to appear
   await page.waitForSelector('[contenteditable], input[placeholder*="name" i]', { timeout: 15000 });
   await page.waitForTimeout(500);
