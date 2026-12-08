@@ -383,6 +383,20 @@ describe('promoteTitle / demoteTitle', () => {
     expect(r.state[1].html).toBe('Groundwater ASTM&nbsp;D1 levels &amp; new');
     expect(r.effects.substrateWrites).toEqual([{ blockId: 'p', html: r.state[1].html }]);
     expect(r.effects.focus).toEqual({ kind: 'imperative', blockId: 'p', atEnd: true });
+    // The text lands in TitleBlock's innerHTML: nothing tag-shaped may
+    // survive, including tags spliced together by the strip itself and
+    // unterminated tags (CodeQL js/incomplete-multi-character-sanitization).
+    for (const evil of [
+      'a<<b>script>alert(1)</script>b',
+      'a<scr<b>ipt>alert(1)</scr</b>ipt>b',
+      'x<img src=y onerror=alert(1)',
+      '1 < 2 > 0',
+    ]) {
+      const out = blocks.htmlToHeadingText(evil);
+      expect(out, evil).not.toMatch(/[<>]/);
+    }
+    expect(blocks.htmlToHeadingText('x<img src=y onerror=alert(1)')).toBe('x&lt;img src=y onerror=alert(1)');
+    expect(blocks.htmlToHeadingText('flow > 5 gpm')).toBe('flow &gt; 5 gpm');
     // No preceding heading → level 1. Non-Family-A and unknown ids → null.
     expect(blocks.convertToHeading([b('p', 'note', 'x')], 'p').state[0].depth).toBe(1);
     expect(blocks.convertToHeading(arr, 't')).toBeNull();

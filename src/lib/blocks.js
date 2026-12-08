@@ -799,9 +799,22 @@ export function convertBlockType(blocks, blockId, newType, { tcState } = {}) {
  */
 export function htmlToHeadingText(html) {
   if (typeof html !== 'string' || !html) return '';
-  return acceptAllInline(html)
-    .replace(/<br\s*\/?>/gi, ' ')
-    .replace(/<[^>]*>/g, '')
+  let text = acceptAllInline(html).replace(/<br\s*\/?>/gi, ' ');
+  // Strip tags to a fixed point: one pass is not enough, because removing a
+  // tag can splice a new one together ("<<b>script>" → "<script>"). The
+  // result is written to TitleBlock's innerHTML, so nothing tag-shaped may
+  // survive.
+  let prev;
+  do {
+    prev = text;
+    text = text.replace(/<[^>]*>/g, '');
+  } while (text !== prev);
+  // Any angle bracket still present is a stray character, not markup (an
+  // unterminated "<img src=x onerror=…" has no ">" for the loop to match).
+  // Escape them so the output can never open an element.
+  return text
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
     .replace(/\s+/g, ' ')
     .trim();
 }
