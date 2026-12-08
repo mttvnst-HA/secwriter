@@ -1,5 +1,15 @@
 import { defineConfig } from '@playwright/test';
 
+// E2E_BUILD=production serves a real production build (`vite build` +
+// `vite preview`) instead of the Vite dev server: bundled chunks and no
+// React.StrictMode effect double-invoke (testing rule #12). VITE_E2E=1
+// keeps the window test seams in that build (src/lib/test-seams.js).
+// E2E_PORT moves the app off 5173 when another checkout's dev server holds
+// it — reuseExistingServer would otherwise silently test that checkout.
+// The collab server's CORS allowlist admits 5173, 4173 and 8080 only.
+const PROD_BUILD = process.env.E2E_BUILD === 'production';
+const APP_PORT = Number(process.env.E2E_PORT || 5173);
+
 export default defineConfig({
   testDir: './tests/e2e',
   timeout: 30000,
@@ -8,7 +18,7 @@ export default defineConfig({
   workers: process.env.CI ? 4 : undefined,
   globalSetup: './tests/e2e/global-setup.js',
   use: {
-    baseURL: 'http://localhost:5173',
+    baseURL: `http://localhost:${APP_PORT}`,
     headless: true,
     viewport: { width: 1280, height: 800 },
     // Diagnostics for CI-only failures. `on-first-retry` keeps the happy
@@ -27,10 +37,15 @@ export default defineConfig({
     : 'list',
   webServer: [
     {
-      command: 'npm run dev',
-      port: 5173,
-      reuseExistingServer: true,
-      timeout: 15000,
+      command: PROD_BUILD
+        ? `npm run build && npm run preview -- --port ${APP_PORT} --strictPort`
+        : `npm run dev -- --port ${APP_PORT} --strictPort`,
+      port: APP_PORT,
+      // Never reuse for the production build: a stale preview would serve
+      // an old dist/.
+      reuseExistingServer: !PROD_BUILD,
+      timeout: PROD_BUILD ? 120000 : 15000,
+      env: PROD_BUILD ? { VITE_E2E: '1' } : {},
     },
     {
       command: 'node server/collab-server.cjs',

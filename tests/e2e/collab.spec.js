@@ -1,6 +1,6 @@
 import { test, expect } from './fixtures.js';
 import http from 'node:http';
-import { createRoom, deleteRoom, joinRoom, getBlockText, waitForConnected, waitForEditable, seedRoom, MINIMAL_SEC } from './collab-helpers.js';
+import { createRoom, deleteRoom, joinRoom, getBlockText, waitForConnected, waitForEditable, seedRoom, MINIMAL_SEC, APP_URL } from './collab-helpers.js';
 import { pmSetCaret } from './pm-helpers.js';
 
 const COLLAB_HTTP = 'http://127.0.0.1:1234';
@@ -142,7 +142,7 @@ test.describe('Collab', () => {
     try {
       await createRoom(room);
       const page = await ctx.newPage();
-      await page.goto(`http://localhost:5173/?room=${room}`);
+      await page.goto(`${APP_URL}/?room=${room}`);
 
       // Either the IdentityModal input or a contenteditable must appear
       const modalInput = page.locator('input[placeholder*="Jordan"]');

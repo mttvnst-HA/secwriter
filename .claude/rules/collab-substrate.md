@@ -70,7 +70,7 @@ Post-#46 (sub-PR 1b), block **html** and block **scalars** travel separate paths
 
 The `NO_EXFIL_PM_ATTRS` constant in `PmEditableBlock.jsx` is the lowercase-HTML translation of `NO_EXFIL_PROPS` (`spellCheck` → `spellcheck`, etc.) wired into PM's `EditorProps.attributes`; both sets are pinned by `src/lib/__tests__/no-exfil.test.js`.
 
-`window.__collab` is exposed in DEV (`import.meta.env.DEV`) for browser-side debugging — gives you `{ ydoc, yOrder, yStore, yMeta, yTc, yComments, awareness, provider, undoManager, publishBlocks, publishMeta, publishTc, dispatchComment, setCursor, undo, redo, canUndo, canRedo, destroy }`.
+`window.__collab` is exposed when `TEST_SEAMS_ENABLED` (`src/lib/test-seams.js`: the dev server, or a `VITE_E2E=1` build — never an ordinary production build) for browser-side debugging and the collab E2E suite — gives you `{ ydoc, yOrder, yStore, yMeta, yTc, yComments, awareness, provider, undoManager, publishBlocks, publishMeta, publishTc, dispatchComment, setCursor, undo, redo, canUndo, canRedo, destroy }`.
 
 **"Connecting to room…" forever?** `useCollabSession`'s lifecycle effect is gated on `inRoom && identity`. If `localStorage` has no saved identity, the app shows a name prompt and the `HocuspocusProvider` is never instantiated. Banner persists indefinitely; `/health` shows 0 connections. Fill the name prompt to unblock.
 

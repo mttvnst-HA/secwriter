@@ -5,6 +5,11 @@ import http from 'node:http';
 
 const COLLAB_HTTP = 'http://127.0.0.1:1234';
 
+/** App origin. Contexts from `browser.newContext()` do not inherit the
+ *  config's baseURL, so collab tests navigate with an absolute URL. Must
+ *  match playwright.config.js (E2E_PORT, default 5173). */
+export const APP_URL = `http://localhost:${process.env.E2E_PORT || 5173}`;
+
 /** POST /rooms to create a room. Returns room id. */
 export async function createRoom(name) {
   return new Promise((resolve, reject) => {
@@ -54,7 +59,7 @@ export async function deleteRoom(name) {
  */
 export async function joinRoom(context, roomName) {
   const page = await context.newPage();
-  await page.goto(`http://localhost:5173/?room=${roomName}`);
+  await page.goto(`${APP_URL}/?room=${roomName}`);
   // Wait for either the identity modal input or the editor to appear
   await page.waitForSelector('[contenteditable], input[placeholder*="name" i]', { timeout: 15000 });
   await page.waitForTimeout(500);
@@ -96,13 +101,18 @@ export const MINIMAL_SEC = `<?xml version="1.0" encoding="windows-1252"?><SEC><M
 
 /** Wait for the collab connection to establish and editor to be ready. */
 export async function waitForConnected(page) {
-  // Wait until at least one contenteditable block is visible and no
-  // "Connecting" text remains on the page. The ConnectionBanner renders
-  // null when connected, so once contenteditable exists and no banner
-  // text is present, we're good.
   await page.waitForSelector('[contenteditable]', { timeout: 20000 });
-  // Give Yjs a moment to complete the sync handshake
-  await page.waitForTimeout(1000);
+  // Wait for the real signal: the Hocuspocus provider has finished its sync
+  // handshake, which also means the server holds a live Y.Doc for the room.
+  // A contenteditable plus a fixed sleep is not that signal — the editor
+  // renders before the WebSocket connects, and `seedRoom` then gets a 409
+  // ("no active session") from the upload route. Callers must have an
+  // identity set (dismissIdentityModal) or the provider is never created.
+  await page.waitForFunction(
+    () => window.__collab?.provider?.isSynced === true,
+    null,
+    { timeout: 20000 },
+  );
 }
 
 /**
