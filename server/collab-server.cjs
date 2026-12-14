@@ -1025,6 +1025,12 @@ function awarenessString(v, max) {
   return typeof v === 'string' && v.length > 0 && v.length <= max ? v : undefined;
 }
 
+// A display name is typed freely (the name prompt has no length limit), so a
+// long one is shortened rather than dropping the user from presence.
+function awarenessName(v) {
+  return typeof v === 'string' && v.length > 0 ? v.slice(0, MAX_AWARENESS_NAME_CHARS) : undefined;
+}
+
 /** Keep only `user: { id, name, color? }` and `cursor: { blockId, index } | null`. */
 function sanitizeAwarenessState(state) {
   const out = {};
@@ -1032,7 +1038,7 @@ function sanitizeAwarenessState(state) {
   const u = state.user;
   if (u && typeof u === 'object') {
     const id = awarenessString(u.id, MAX_AWARENESS_ID_CHARS);
-    const name = awarenessString(u.name, MAX_AWARENESS_NAME_CHARS);
+    const name = awarenessName(u.name);
     if (id && name) {
       out.user = { id, name };
       const color = awarenessString(u.color, MAX_AWARENESS_COLOR_CHARS);
@@ -1051,28 +1057,64 @@ function sanitizeAwarenessState(state) {
   return out;
 }
 
-function awarenessOwner(document, clientId) {
+/**
+ * clientId -> owning connection, built once per frame. A frame can name
+ * millions of client ids, so a per-id scan of every connection would cost
+ * ids x connections on the shared event loop.
+ */
+function awarenessOwners(document) {
+  const owners = new Map();
   for (const conn of document.getConnections()) {
-    if (document.getClients(conn).has(clientId)) return conn;
+    for (const clientId of document.getClients(conn)) owners.set(clientId, conn);
   }
-  return null;
+  return owners;
+}
+
+/**
+ * True when two connections belong to the same authenticated subject. A
+ * provider that reconnects on a new socket keeps its awareness client id,
+ * while the server may still hold the old socket until its ping timeout; the
+ * new connection must be able to take that id over. Under auth=none every
+ * connection is the shared public user, so no takeover is allowed there.
+ */
+function sameAwarenessSubject(a, b) {
+  const ua = a && a.context && a.context.user;
+  const ub = b && b.context && b.context.user;
+  return !!(ua && ub && typeof ua.id === 'string' && ua.id !== PUBLIC_TENANT &&
+    ua.id === ub.id && ua.tenant === ub.tenant);
 }
 
 async function beforeHandleAwareness({ document, connection, states, removedClients }) {
   if (!connection) return;
   let owned = document.getClients(connection).size;
+  const owners = awarenessOwners(document);
+  // The server's own awareness client id is never owned by a connection, and
+  // y-protocols renews whatever state it holds every 15s for as long as the
+  // document is resident, so a state written there would outlive its sender.
+  const serverClientId = document.awareness && document.awareness.clientID;
   for (const [clientId, state] of states) {
-    const owner = awarenessOwner(document, clientId);
-    if (owner && owner !== connection) { states.delete(clientId); continue; }
-    if (!owner) {
+    if (clientId === serverClientId) { states.delete(clientId); continue; }
+    const owner = owners.get(clientId) || null;
+    if (owner && owner !== connection && !sameAwarenessSubject(owner, connection)) {
+      states.delete(clientId);
+      continue;
+    }
+    if (owner !== connection) {
       if (owned >= MAX_AWARENESS_CLIENTS_PER_CONNECTION) { states.delete(clientId); continue; }
       owned++;
     }
     states.set(clientId, sanitizeAwarenessState(state));
   }
+  // Only a connection's own client ids may be cleared. Every state a
+  // connection sets is owned by it, so an unowned id has no state to clear;
+  // passing its removal through would still add an awareness meta entry
+  // (y-protocols keeps meta for removed clients and scans it every 3s), so a
+  // frame of forged removals would grow that map without bound.
   for (const clientId of removedClients) {
-    const owner = awarenessOwner(document, clientId);
-    if (owner && owner !== connection) removedClients.delete(clientId);
+    const owner = owners.get(clientId);
+    if (owner !== connection && !(owner && sameAwarenessSubject(owner, connection))) {
+      removedClients.delete(clientId);
+    }
   }
 }
 

@@ -18,6 +18,7 @@ let _encodeWindows1252 = null;
 let _yBlocksToArray = null;
 let _readYMeta = null;
 let _readComments = null;
+let _maxCommentItems = null;
 let _withRenderBudget = null;
 let _chargeRenderBudget = null;
 let _withSgmlParseGuard = null;
@@ -176,6 +177,7 @@ async function loadModules() {
   _yBlocksToArray = collabMod.yBlocksToArray;
   _readYMeta = collabMod.readYMeta;
   _readComments = collabMod.readComments;
+  _maxCommentItems = collabMod.MAX_COMMENT_ITEMS;
   // readLint no longer needed here — serializeLintSidecar is synchronous CJS.
 }
 
@@ -237,7 +239,7 @@ function serializeCopy(ydoc, ydocBytes) {
 
   // 3. Comments sidecar, cut to MAX_SIDECAR_JSON_CHARS.
   const trimmed = [];
-  const commentsArray = boundComments(Object.values(_readComments(yComments)));
+  const commentsArray = boundComments(Object.values(_readComments(yComments, { maxItems: _maxCommentItems })));
   if (commentsArray.trimmed) trimmed.push('comments');
   const commentsJson = JSON.stringify({ version: 1, comments: commentsArray.kept });
 
@@ -272,6 +274,7 @@ const MAX_SIDECAR_JSON_CHARS = 8 * 1024 * 1024;
 const MAX_LINT_DEPTH = 6;
 const MAX_LINT_STRING_CHARS = 64 * 1024;
 const LINT_FINGERPRINT_LEN = 24;
+const LINT_FINGERPRINT_RE = /^[0-9a-f]{24}$/;
 
 /**
  * Keep the comments (and, in the last one kept, the entries) that fit in
@@ -397,8 +400,10 @@ function buildLintSidecar(yLint, yLintIgnored, yLintMutedNlp, budget) {
     yLint.forEach((entry, fingerprint) => {
       if (!entry || typeof entry !== 'object') return;
       // The client decoder reads `good` in fixed 24-char slices, so a key of
-      // any other length would misalign every fingerprint after it.
-      if (fingerprint.length !== LINT_FINGERPRINT_LEN) return;
+      // any other length would misalign every fingerprint after it. Client
+      // fingerprints are lowercase hex; any other character could JSON-escape
+      // to six, so the flat per-key charge below would undercount.
+      if (!LINT_FINGERPRINT_RE.test(fingerprint)) return;
       if (entry.kind === 'good') {
         chargeLint(budget, LINT_FINGERPRINT_LEN);
         goodParts.push(fingerprint);

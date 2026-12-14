@@ -75,8 +75,13 @@ export default function RemoteCursors({ peers, selfId, editorRef }) {
         const root = container || document;
         const registered = getBlockEditable(cursor.blockId);
         const inScope = registered && (!container || container.contains(registered));
+        // cursor.blockId is a peer-written string: escape it so a quote or
+        // backslash cannot make querySelector throw and stop every cursor.
+        const safeId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(cursor.blockId)
+          : String(cursor.blockId).replace(/[^A-Za-z0-9_-]/g, (ch) => `\\${ch.codePointAt(0).toString(16)} `);
         const blockEl = (inScope ? registered : null)
-          || root.querySelector(/* allowed: block-registry fallback */ `[data-block-id="${cursor.blockId}"]`);
+          || root.querySelector(/* allowed: block-registry fallback */ `[data-block-id="${safeId}"]`);
         if (!blockEl) continue;
         const rect = caretRectAt(blockEl, cursor.index || 0);
         if (!rect) continue;

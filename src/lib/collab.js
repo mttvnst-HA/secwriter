@@ -345,9 +345,11 @@ function readBlockScalars(yMap) {
       if (Number.isInteger(v)) block[k] = Math.min(Math.max(v, min), max);
     } else if (k === 'revision') {
       // The serializer turns revision into a tag name (toUpperCase), so keep
-      // only the supported kinds.
-      if (REVISION_KINDS.has(v)) block[k] = v;
-    } else if (isBoundedString(v)) block[k] = v;
+      // only the supported kinds. null is kept as stored (section is null
+      // before the first title): dropping it makes the next publish delete
+      // the key as a new undo step.
+      if (v === null || REVISION_KINDS.has(v)) block[k] = v;
+    } else if (v === null || isBoundedString(v)) block[k] = v;
   }
   return block;
 }
@@ -417,13 +419,16 @@ function isSafeScalar(v) {
 }
 
 // Meta keys the UI and the serializer treat as strings (trim, toUpperCase,
-// template literals); any other type is reported as undefined.
+// template literals); any other type, null included, is reported as
+// undefined. No client writes null to these keys, and the serializer's
+// destructuring defaults do not apply to null (it would write SECTION null).
 const STRING_META_KEYS = new Set([
   'sectionNumber', 'sectionTitle', 'date', 'fileName', 'rawHeader', 'lockedBy', 'lockedByName',
 ]);
 
-// Comments plus reply entries read from a room. Far above any real review
-// thread count; it bounds the objects a store builds from a peer's map.
+// Comments plus reply entries the server's store reads from a room. Far
+// above any real review thread count; it bounds the objects a store builds
+// from a peer's map.
 export const MAX_COMMENT_ITEMS = 20000;
 
 function boundedString(v) {
@@ -481,7 +486,10 @@ export function readPresenceState(state) {
   const u = state.user;
   if (u && typeof u === 'object') {
     const id = presenceString(u.id);
-    const name = presenceString(u.name);
+    // Names are typed freely, so a long one is shortened, not dropped.
+    const name = typeof u.name === 'string' && u.name.length > 0
+      ? u.name.slice(0, MAX_PRESENCE_CHARS)
+      : undefined;
     if (id && name) {
       out.user = { id, name };
       const color = presenceString(u.color);
@@ -541,14 +549,16 @@ export function publishTcToDoc(ydoc, yTc, { enabled }) {
  * The shape matches the React `comments` Map value used elsewhere in the
  * app, so callers can do `new Map(Object.entries(readComments(yComments)))`.
  */
-export function readComments(yComments) {
+export function readComments(yComments, { maxItems = Infinity } = {}) {
   const out = {};
   if (!yComments || typeof yComments.forEach !== 'function') return out;
   // Peers choose how many comments and entries there are, and each one read
-  // becomes a full object with defaults, so the total read is capped.
+  // becomes a full object with defaults. The server's store passes
+  // MAX_COMMENT_ITEMS; browsers read every comment, because the comments
+  // reducer treats a seen comment missing from a read as deleted.
   let items = 0;
   yComments.forEach((cMap, id) => {
-    if (items >= MAX_COMMENT_ITEMS) return;
+    if (items >= maxItems) return;
     if (!cMap || typeof cMap.get !== 'function') return;
     items++;
     const entry = {
@@ -565,7 +575,7 @@ export function readComments(yComments) {
     const entries = cMap.get('entries');
     if (entries && typeof entries.forEach === 'function') {
       entries.forEach((eMap) => {
-        if (items >= MAX_COMMENT_ITEMS) return;
+        if (items >= maxItems) return;
         if (!eMap || typeof eMap.get !== 'function') return;
         items++;
         const e = {
