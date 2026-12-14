@@ -315,11 +315,16 @@ export function useBlockLinting({
 
 // ── Helpers (module-internal) ───────────────────────────────────────────────
 
+// Most findings per block turned into DOM Ranges. createRangeForMatch walks
+// the block's whole text for each one, so an unbounded count of findings
+// (one word repeated many times by a collaborator) would be quadratic.
+const MAX_BLOCK_FINDINGS = 200;
+
 /** Convert a violation array to findings with Range objects against the live DOM. */
 function toFindings(el, violations) {
   if (!violations.length) return [];
   const out = [];
-  for (const v of violations) {
+  for (const v of violations.slice(0, MAX_BLOCK_FINDINGS)) {
     const range = createRangeForMatch(el, v.match, v.index);
     if (range) out.push({ range, violation: v });
   }

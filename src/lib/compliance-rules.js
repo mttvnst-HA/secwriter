@@ -7,7 +7,9 @@
  */
 
 import rulesData from '../data/ufs-1-300-02-rules.json';
-import { getNlp, isNlpReady, preloadNlp } from './nlp-rules.js';
+import {
+  getNlp, isNlpReady, preloadNlp, MAX_LINT_TEXT_CHARS, exceedsNlpSentenceLimit,
+} from './nlp-rules.js';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -132,6 +134,7 @@ function computePosSuppression(plainText) {
   }
   const nlp = getNlp();
   if (!nlp) return empty;
+  if (exceedsNlpSentenceLimit(plainText)) return empty;
 
   let doc;
   try { doc = nlp(plainText); }
@@ -278,8 +281,10 @@ function buildSymbolPattern(entry) {
     '°': /(\d)\s*°/g,
     // Match & only between words: "sand & gravel"
     '&': /\b(\w+)\s*&\s*(\w+)\b/g,
-    // Match @ only between number and unit: "3 @ $10"
-    '@': /(\d+)\s*@\s*/g,
+    // Match @ only between number and unit: "3 @ $10". The lookbehind starts
+    // a match only at the first digit of a run, so a long digit run with no
+    // "@" is scanned once rather than once per digit (quadratic).
+    '@': /(?<!\d)(\d+)\s*@\s*/g,
   };
 
   if (contextPatterns[symbol]) {
@@ -530,11 +535,20 @@ function buildSymbolFix(entry) {
  * @param {Object} options - { skipBrackets: true, isNoteBlock: false }
  * @returns {Array} violations - [{ ruleId, blockId, match, index, sentence, fix, message, severity, category, ufsRef, replacement }]
  */
+// Block text is written by collaborators and scanned on the UI thread, so
+// the scan is bounded. Text over MAX_LINT_TEXT_CHARS (nlp-rules.js) is not
+// linted. Each rule stops after MAX_MATCHES_PER_RULE matches, which bounds
+// the per-match work below (sentence and quote lookups) for a word repeated
+// many times.
+export { MAX_LINT_TEXT_CHARS };
+export const MAX_MATCHES_PER_RULE = 500;
+
 export function runStaticRules(plainText, blockId, rules, options = {}) {
   const { skipBrackets = true, isNoteBlock = false } = options;
   const violations = [];
 
   if (!plainText || !plainText.trim()) return violations;
+  if (plainText.length > MAX_LINT_TEXT_CHARS) return violations;
 
   // Notes are completely exempt from UFS 1-300-02 compliance checking
   if (isNoteBlock) return violations;
@@ -542,10 +556,17 @@ export function runStaticRules(plainText, blockId, rules, options = {}) {
   // Pre-process: identify bracket ranges to exclude (sorted by start for binary search)
   let bracketRanges = [];
   if (skipBrackets) {
-    const bracketPattern = /\[[^\]]*\]/g;
-    let m;
-    while ((m = bracketPattern.exec(plainText)) !== null) {
-      bracketRanges.push({ start: m.index, end: m.index + m[0].length });
+    // Same ranges as matching /\[[^\]]*\]/g, in one pass: the regex
+    // rescans to the end of the text from every unmatched "[" (quadratic).
+    // Once a "[" has no "]" after it, no later "[" can have one either.
+    let pos = 0;
+    for (;;) {
+      const open = plainText.indexOf('[', pos);
+      if (open < 0) break;
+      const close = plainText.indexOf(']', open + 1);
+      if (close < 0) break;
+      bracketRanges.push({ start: open, end: close + 1 });
+      pos = close + 1;
     }
     // Already sorted by start from left-to-right exec, but enforce for safety
     bracketRanges.sort((a, b) => a.start - b.start);
@@ -572,7 +593,9 @@ export function runStaticRules(plainText, blockId, rules, options = {}) {
     rule.pattern.lastIndex = 0;
 
     let match;
+    let matchCount = 0;
     while ((match = rule.pattern.exec(plainText)) !== null) {
+      if (++matchCount > MAX_MATCHES_PER_RULE) break;
       const matchStart = match.index;
       const matchEnd = matchStart + match[0].length;
 

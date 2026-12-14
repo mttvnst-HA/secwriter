@@ -239,14 +239,22 @@ describe('serializeRoom', () => {
   // once per block per walk, so 2 blocks → 2 calls for a single walk.
   it('walks the block store exactly once per flush', async () => {
     const ydoc = await buildTestDoc();
-    const yStore = ydoc.getMap('store');
-    const realGet = yStore.get.bind(yStore);
+    // serializeRoom reads a private copy of the doc (built with the server's
+    // CommonJS yjs), so count gets on any doc's top-level 'store' map other
+    // than the live one.
+    const proto = require_('yjs').Map.prototype;
+    const realGet = proto.get;
     let gets = 0;
-    yStore.get = (key) => { gets += 1; return realGet(key); };
+    proto.get = function (key) {
+      if (this.doc && this.doc !== ydoc && this.doc.share.get('store') === this) gets += 1;
+      return realGet.call(this, key);
+    };
 
-    await serializeRoom(ydoc);
-
-    yStore.get = realGet;
+    try {
+      await serializeRoom(ydoc);
+    } finally {
+      proto.get = realGet;
+    }
     assert.equal(gets, 2, 'one walk over 2 blocks; a second walk would be 4');
   });
 

@@ -99,13 +99,50 @@ export function maskAbbreviationPeriods(text) {
   if (typeof text !== 'string' || !text) return text;
   if (!text.includes('.')) return text;
 
+  // One pass. Calling isAbbreviationPeriod per period walks left to the
+  // token start each time, which is quadratic on a long run of periods with
+  // no whitespace. Instead track the current token's non-period characters
+  // as we go: Rule 2 only accepts a stripped token of at most
+  // MAX_ABBREV_ALPHA_LEN code units (or four code points, at most eight
+  // units), so only the first TOKEN_KEEP units need keeping.
+  const TOKEN_KEEP = 16;
+  let stripped = ''; // non-period chars of the current token (first TOKEN_KEEP)
+  let strippedLen = 0; // their full count, in code units
   let out = '';
   for (let i = 0; i < text.length; i++) {
-    if (text[i] === '.' && isAbbreviationPeriod(text, i)) {
-      out += ABBREV_PERIOD_MASK;
+    const ch = text[i];
+    if (ch === '.') {
+      out += isEmbeddedPeriod(text, i) || isAbbreviationToken(stripped, strippedLen)
+        ? ABBREV_PERIOD_MASK
+        : ch;
+      continue;
+    }
+    out += ch;
+    if (/\s/.test(ch)) {
+      stripped = '';
+      strippedLen = 0;
     } else {
-      out += text[i];
+      if (strippedLen < TOKEN_KEEP) stripped += ch;
+      strippedLen++;
     }
   }
   return out;
+}
+
+// Rule 1 of isAbbreviationPeriod.
+function isEmbeddedPeriod(text, periodIdx) {
+  if (periodIdx > 0 && periodIdx + 1 < text.length) {
+    const prev = text[periodIdx - 1];
+    const next = text[periodIdx + 1];
+    if (/[\p{L}\p{N}]/u.test(prev) && /[\p{L}\p{N}]/u.test(next)) return true;
+  }
+  return false;
+}
+
+// Rule 2 of isAbbreviationPeriod, given the token's characters with its
+// periods removed (the first 16 code units) and their full length.
+function isAbbreviationToken(stripped, strippedLen) {
+  if (strippedLen === 0 || strippedLen > 16) return false;
+  if (/^\p{Lu}+$/u.test(stripped) && stripped.length <= MAX_ABBREV_ALPHA_LEN) return true;
+  return /^\p{Lu}\p{Ll}{1,3}$/u.test(stripped);
 }

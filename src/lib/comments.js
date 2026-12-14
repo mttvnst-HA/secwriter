@@ -281,31 +281,69 @@ export function getBlockComments(state, blockId) {
 // occurrence (and are dropped if no non-overlapping occurrence exists).
 // Returns `[{ text, comment: null }]` when there is no work to do, so
 // callers can map without a length check.
+//
+// Comments and text come from peers and run during render, so the work is
+// bounded: at most MAX_SEGMENT_COMMENTS comments are matched per call, an
+// overlap skips straight past the claimed range it hit (found by binary
+// search, not a scan of every claimed range), and the characters searched
+// are charged to a budget linear in the text length. Comments past either
+// limit are left unhighlighted.
+export const MAX_SEGMENT_COMMENTS = 500;
+const SEGMENT_SEARCH_FACTOR = 16;
+const SEGMENT_SEARCH_BASE = 2000;
+
+// Index of the claimed range (sorted by start, disjoint) that overlaps
+// [start, end), or -1.
+function findOverlap(claimed, start, end) {
+  let lo = 0;
+  let hi = claimed.length;
+  while (lo < hi) { // first range whose end > start
+    const mid = (lo + hi) >>> 1;
+    if (claimed[mid].end > start) hi = mid; else lo = mid + 1;
+  }
+  return lo < claimed.length && claimed[lo].start < end ? lo : -1;
+}
+
+function insertClaimed(claimed, m) {
+  let lo = 0;
+  let hi = claimed.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (claimed[mid].start < m.start) lo = mid + 1; else hi = mid;
+  }
+  claimed.splice(lo, 0, m);
+}
+
 export function computeCommentSegments(text, blockComments) {
   if (typeof text !== 'string') return [{ text: '', comment: null }];
   if (text === '') return [{ text: '', comment: null }];
   const safe = Array.isArray(blockComments) ? blockComments : [];
   if (safe.length === 0) return [{ text, comment: null }];
 
-  const matches = [];
-  for (const c of safe) {
+  const matches = []; // sorted by start, disjoint
+  let budget = SEGMENT_SEARCH_FACTOR * text.length + SEGMENT_SEARCH_BASE;
+  let considered = 0;
+  outer: for (const c of safe) {
     const needle = c?.highlightText;
     if (typeof needle !== 'string' || needle === '') continue;
+    if (++considered > MAX_SEGMENT_COMMENTS) break;
     let from = 0;
     while (from <= text.length) {
+      if (budget <= 0) break outer;
       const idx = text.indexOf(needle, from);
+      budget -= (idx < 0 ? text.length : idx) - from + 1;
       if (idx < 0) break;
       const end = idx + needle.length;
-      const overlaps = matches.some((m) => !(end <= m.start || idx >= m.end));
-      if (!overlaps) {
-        matches.push({ start: idx, end, comment: c });
+      const hit = findOverlap(matches, idx, end);
+      if (hit < 0) {
+        insertClaimed(matches, { start: idx, end, comment: c });
         break;
       }
-      from = idx + 1;
+      // Every start in [idx, matches[hit].end) still overlaps that range.
+      from = Math.max(idx + 1, matches[hit].end);
     }
   }
   if (matches.length === 0) return [{ text, comment: null }];
-  matches.sort((a, b) => a.start - b.start);
   const segs = [];
   let cursor = 0;
   for (const m of matches) {

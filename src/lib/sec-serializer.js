@@ -106,8 +106,21 @@ export function withSgmlParseGuard(guard, fn) {
  * Convert editor HTML back to SEC SGML inline tags.
  * Uses DOM parsing to correctly handle nested and cross-nested spans.
  */
+// Text that the XML parse below would read as exactly one text node equal to
+// the input: no markup or entity (`<`, `&`), no `\r` (XML line-end
+// normalization), no `]]>` and no character XML forbids (C0 controls other
+// than tab/newline, surrogates, U+FFFE/U+FFFF). Surrogate pairs are excluded
+// too, which only sends them to the slower path.
+const PLAIN_TEXT_RE = /^[^<&\r\u0000-\u0008\u000B\u000C\u000E-\u001F\uD800-\uDFFF\uFFFE\uFFFF]*$/;
+
 function htmlToSgml(html) {
   if (!html) return '';
+  // Plain text needs no parser: building a DOM for it gives one text node,
+  // which walkNodeToSgml escapes. Skipping the parse keeps the cost of the
+  // many short strings a table or reference holds linear in their length.
+  if (PLAIN_TEXT_RE.test(html) && !html.includes(']]>')) {
+    return escapeXmlText(html.replace(/\u200B/g, ''));
+  }
   if (parseGuard) parseGuard(html);
 
   // Escape ampersands that aren't already entities for valid XML parsing

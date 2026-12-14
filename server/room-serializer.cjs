@@ -43,6 +43,14 @@ const MAX_SEC_NESTING_DEPTH = 64;
 const MAX_SEC_DOM_NODES = 200000;
 const MAX_STORE_DOM_NODES = 2 * MAX_SEC_DOM_NODES;
 
+// Most strings one store may hand to the DOM parser. Each parse pays a fixed
+// cost (a tokenizer pass here, then a new parser, document and selector in
+// htmlToSgml) however short the string, so the node budget alone would still
+// let a document of tiny marked-up table cells or ref fields run hundreds of
+// thousands of parses on the shared event loop. Plain-text strings skip the
+// parser (htmlToSgml) and are not counted.
+const MAX_STORE_PARSES = 20000;
+
 /**
  * Build the check serializeRoom runs on each string just before htmlToSgml
  * parses it. It rejects markup whose elements nest deeper than
@@ -64,6 +72,7 @@ const MAX_STORE_DOM_NODES = 2 * MAX_SEC_DOM_NODES;
 function createSgmlParseGuard() {
   let storeNodes = 0;
   let nodes = 0;
+  let parses = 0;
   const count = (n = 1) => {
     if ((nodes += n) > MAX_SEC_DOM_NODES) {
       throw new Error(`markup would build more than ${MAX_SEC_DOM_NODES} DOM nodes`);
@@ -73,6 +82,9 @@ function createSgmlParseGuard() {
     }
   };
   return (html) => {
+    if (++parses > MAX_STORE_PARSES) {
+      throw new Error(`store would parse more than ${MAX_STORE_PARSES} markup strings`);
+    }
     // htmlToSgml parses `<br>` as `<br/>`; a bare one would count as nesting.
     const xml = html.replace(/<br\s*\/?>/gi, '<br/>');
     nodes = 0;
@@ -176,6 +188,27 @@ async function loadModules() {
 async function serializeRoom(ydoc) {
   await loadModules();
 
+  // 1. Binary CRDT snapshot
+  const ydocBytes = Y.encodeStateAsUpdate(ydoc);
+
+  // Read everything below from a private copy, never from `ydoc` itself. The
+  // store path passes the live, resident Hocuspocus doc, and the shared html
+  // cache (pm-fragment-cache getCachedHtml, reached through yBlocksToArray)
+  // registers an observeDeep listener on every slot it reads. Left on the live
+  // doc, those listeners make Yjs compute an event path for every changed
+  // child in every later transaction, so one small peer update touching many
+  // children of a large fragment costs quadratic time on the shared event
+  // loop. The copy is decoded in linear time and dropped after this store.
+  const copy = new Y.Doc({ gc: true });
+  try {
+    Y.applyUpdate(copy, ydocBytes);
+    return serializeCopy(copy, ydocBytes);
+  } finally {
+    copy.destroy();
+  }
+}
+
+function serializeCopy(ydoc, ydocBytes) {
   const yOrder = ydoc.getArray('order');
   const yStore = ydoc.getMap('store');
   const yMeta = ydoc.getMap('meta');
@@ -183,9 +216,6 @@ async function serializeRoom(ydoc) {
   const yLint = ydoc.getMap('lint');
   const yLintIgnored = ydoc.getMap('lintIgnored');
   const yLintMutedNlp = ydoc.getMap('lintMutedNlp');
-
-  // 1. Binary CRDT snapshot
-  const ydocBytes = Y.encodeStateAsUpdate(ydoc);
 
   // 2. .SEC file
   const blocks = _withRenderBudget(MAX_RENDER_SLOT_CHARS, MAX_RENDER_ROOM_CHARS, () => {

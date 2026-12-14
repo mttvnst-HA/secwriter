@@ -429,6 +429,19 @@ function createCollabServer(config) {
       for (const [client, ranges] of ds.clients) {
         const ss = document.store.clients.get(client);
         const known = ss ? Y.getState(document.store, client) : 0;
+        // Yjs encodes a delete set sorted and merged per client. Refuse any
+        // other layout: repeated or overlapping ranges would make this walk
+        // (and Yjs's own apply) revisit the same structs once per range, so
+        // one small frame could cost quadratic time. Ranges that are strictly
+        // increasing and disjoint visit each struct at most once, plus one
+        // boundary struct per range.
+        let prevEnd = -1;
+        for (const { clock, len } of ranges) {
+          if (!(Number.isInteger(clock) && Number.isInteger(len) && len > 0 && clock >= prevEnd)) {
+            return Infinity;
+          }
+          prevEnd = clock + len;
+        }
         for (const { clock, len } of ranges) {
           let live = clock + len > known; // pending: applied later, charge it
           // Same walk Yjs does when it applies this range.
