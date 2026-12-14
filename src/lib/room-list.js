@@ -11,7 +11,10 @@
  * read. A later page that fails leaves the rooms read so far.
  */
 
-export const MAX_ROOM_LIST_PAGES = 20;
+// The server caps a tenant at 4000 rooms by default (SIM_MAX_ROOMS_PER_TENANT)
+// in pages of up to 200, so 25 pages covers a full tenant plus a few short
+// pages.
+export const MAX_ROOM_LIST_PAGES = 25;
 
 /**
  * @param {string} baseUrl  COLLAB_HTTP_URL

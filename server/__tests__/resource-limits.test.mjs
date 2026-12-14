@@ -341,14 +341,15 @@ describe('GET /rooms bounds', () => {
       let fullReads = 0;
       let ydocReads = 0;
       let listings = 0;
-      const listRooms = storage.listRooms.bind(storage);
-      storage.listRooms = async (...a) => { listings++; return listRooms(...a); };
+      const listRoomsPage = storage.listRoomsPage.bind(storage);
+      storage.listRoomsPage = async (...a) => { listings++; return listRoomsPage(...a); };
       const readRoom = storage.readRoom.bind(storage);
       const readYdoc = storage.readYdoc.bind(storage);
       storage.readRoom = async (...a) => { fullReads++; return readRoom(...a); };
       storage.readYdoc = async (...a) => { ydocReads++; return readYdoc(...a); };
 
       await withHttp({ storage, boundDocs: new Map(), flushRoom: async () => true, maxDocBytes: 8 * 1024 * 1024 }, async (base) => {
+        const cursors = [];
         const listAll = async () => {
           const pages = [];
           let cursor = null;
@@ -358,6 +359,7 @@ describe('GET /rooms bounds', () => {
             const body = JSON.parse(res.body);
             pages.push(body.rooms);
             cursor = body.nextCursor;
+            if (cursor) cursors.push(cursor);
           } while (cursor);
           return pages;
         };
@@ -369,10 +371,25 @@ describe('GET /rooms bounds', () => {
         assert.equal(rooms.find((r) => r.id === 'zz-bad').sectionNumber, null);
         assert.equal(fullReads, 0, 'listing read full room artifacts');
         assert.equal(ydocReads, 451);
-        assert.equal(listings, 1, 'continuation pages re-listed storage');
+        assert.equal(listings, 3, 'one bounded storage page per request');
         await listAll();
-        assert.equal(listings, 2, 'a first page must list storage afresh');
+        assert.equal(listings, 6);
         assert.equal(ydocReads, 451, 'unchanged rooms were read again');
+        // Cursors are sealed tokens: never a room id or storage key in the
+        // clear, and a forged or altered one is refused.
+        // Check the decoded bytes, not the base64url text: random ciphertext
+        // can spell "r298" in base64 by chance.
+        for (const c of cursors) {
+          assert.ok(/^[A-Za-z0-9_-]+$/.test(c), c);
+          const raw = Buffer.from(c, 'base64url').toString('latin1');
+          for (const id of ['r199', 'r399', '_public/']) assert.ok(!raw.includes(id), c);
+        }
+        const altered = cursors[0].slice(0, -4) + (cursors[0].endsWith('AAAA') ? 'BBBB' : 'AAAA');
+        for (const c of [altered, 'r199', '../x', '_public/r199.ydoc']) {
+          const res = await request(`${base}/rooms?cursor=${encodeURIComponent(c)}`);
+          assert.equal(res.status, 400, c);
+        }
+        assert.equal(listings, 6, 'a refused cursor reached storage');
       });
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });

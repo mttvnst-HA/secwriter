@@ -58,6 +58,17 @@ const {
   planArtifactWrites,
 } = require('./storage-shared.cjs');
 
+// Listing ACL cache (readAclCached): total bytes, largest cached entry, and
+// how long an entry is trusted when nothing in this process wrote it.
+// Sizes are estimates of heap use: a parsed ACL takes several times its JSON
+// length, and every entry carries its key and bookkeeping.
+const ACL_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const ACL_CACHE_MAX_ENTRY_BYTES = 64 * 1024;
+const ACL_CACHE_MAX_ENTRIES = 20000;
+const ACL_CACHE_ENTRY_OVERHEAD = 512;
+const ACL_CACHE_PARSED_FACTOR = 4;
+const ACL_CACHE_DEFAULT_MAX_AGE_MS = 60 * 1000;
+
 class RoomStorageBase {
   // ── Public methodset (all keyed by composite (tenant, roomId)) ───────────
 
@@ -105,7 +116,12 @@ class RoomStorageBase {
   async writeAcl(tenant, roomId, acl) {
     const entry = ARTIFACT_CATALOG.find(c => c.kind === ARTIFACT_KIND_ACL);
     const key = this._keyForArtifact(tenant, roomId, ARTIFACT_KIND_ACL);
-    await this._putBytes(key, Buffer.from(JSON.stringify(acl), 'utf-8'), { contentType: entry.contentType });
+    this._invalidateAcl(key);
+    try {
+      await this._putBytes(key, Buffer.from(JSON.stringify(acl), 'utf-8'), { contentType: entry.contentType });
+    } finally {
+      this._invalidateAcl(key);
+    }
   }
 
   /**
@@ -120,7 +136,81 @@ class RoomStorageBase {
   async writeAclIfAbsent(tenant, roomId, acl) {
     const entry = ARTIFACT_CATALOG.find(c => c.kind === ARTIFACT_KIND_ACL);
     const key = this._keyForArtifact(tenant, roomId, ARTIFACT_KIND_ACL);
-    return this._putBytesIfAbsent(key, Buffer.from(JSON.stringify(acl), 'utf-8'), { contentType: entry.contentType });
+    this._invalidateAcl(key);
+    try {
+      return await this._putBytesIfAbsent(key, Buffer.from(JSON.stringify(acl), 'utf-8'), { contentType: entry.contentType });
+    } finally {
+      this._invalidateAcl(key);
+    }
+  }
+
+  /**
+   * ACL read for the room LISTING only, served from a small in-process cache
+   * so repeated listings do not re-read every room's ACL. Every ACL write,
+   * delete, archive, restore and migration made through this storage object
+   * invalidates the entry (before and after the write, and a read that raced
+   * a write is not cached), so in-process changes are seen at once; a change
+   * made outside this process is seen within `maxAgeMs`. The cache is bounded
+   * by total ACL bytes; one ACL over ACL_CACHE_MAX_ENTRY_BYTES is not cached.
+   * Authorization decisions keep calling readAcl (uncached). Callers must
+   * not mutate the returned object.
+   */
+  async readAclCached(tenant, roomId, maxAgeMs = ACL_CACHE_DEFAULT_MAX_AGE_MS) {
+    const key = this._keyForArtifact(tenant, roomId, ARTIFACT_KIND_ACL);
+    const cache = this._aclCacheMap();
+    const hit = cache.get(key);
+    if (hit && Date.now() - hit.at < maxAgeMs) {
+      cache.delete(key);
+      cache.set(key, hit); // most recently used
+      return hit.acl;
+    }
+    const seq = this._aclWriteSeq || 0;
+    const bytes = await this._getBytes(key);
+    let acl = null;
+    if (bytes != null) {
+      try { acl = JSON.parse(bytes.toString('utf-8')); } catch { acl = null; }
+    }
+    const size = (bytes == null ? 0 : bytes.length * ACL_CACHE_PARSED_FACTOR) + key.length * 2 + ACL_CACHE_ENTRY_OVERHEAD;
+    if ((this._aclWriteSeq || 0) === seq && size <= ACL_CACHE_MAX_ENTRY_BYTES) {
+      this._dropAclEntry(key);
+      cache.set(key, { at: Date.now(), acl, size });
+      this._aclCacheBytes += size;
+      while ((this._aclCacheBytes > ACL_CACHE_MAX_BYTES || cache.size > ACL_CACHE_MAX_ENTRIES) && cache.size > 0) {
+        this._dropAclEntry(cache.keys().next().value); // least recently used
+      }
+    }
+    return acl;
+  }
+
+  _aclCacheMap() {
+    if (!this._aclCache) {
+      this._aclCache = new Map();
+      this._aclCacheBytes = 0;
+    }
+    return this._aclCache;
+  }
+
+  _dropAclEntry(key) {
+    const cache = this._aclCacheMap();
+    const e = cache.get(key);
+    if (!e) return;
+    cache.delete(key);
+    this._aclCacheBytes -= e.size;
+  }
+
+  /** Invalidate one ACL key (or, with no key, the whole cache). */
+  _invalidateAcl(key) {
+    this._aclWriteSeq = (this._aclWriteSeq || 0) + 1;
+    if (key == null) {
+      this._aclCache = null;
+      this._aclCacheBytes = 0;
+    } else {
+      this._dropAclEntry(key);
+    }
+  }
+
+  _invalidateRoomAcl(tenant, roomId) {
+    this._invalidateAcl(this._keyForArtifact(tenant, roomId, ARTIFACT_KIND_ACL));
   }
 
   async deleteRoom(tenant, roomId) {
@@ -140,8 +230,13 @@ class RoomStorageBase {
       ...ARTIFACT_CATALOG.filter(c => c.kind === ARTIFACT_KIND_YDOC),
       ...ARTIFACT_CATALOG.filter(c => c.kind === ARTIFACT_KIND_ACL),
     ];
-    for (const { kind } of order) {
-      await this._deleteKey(this._keyForArtifact(tenant, roomId, kind));
+    this._invalidateRoomAcl(tenant, roomId);
+    try {
+      for (const { kind } of order) {
+        await this._deleteKey(this._keyForArtifact(tenant, roomId, kind));
+      }
+    } finally {
+      this._invalidateRoomAcl(tenant, roomId);
     }
   }
 
@@ -159,6 +254,31 @@ class RoomStorageBase {
       if (parsed && parsed.tenant === t) rooms.add(parsed.roomId);
     }
     return [...rooms];
+  }
+
+  /**
+   * One page of room ids in ONE tenant: { ids, cursor }. `cursor` is null on
+   * the last page; otherwise pass it back unchanged for the next page. A
+   * cursor is opaque and backend-specific: hand it only to this same storage
+   * object, never accept one from a client. A page may hold fewer than
+   * `limit` ids (even none) before the last page, and an id may have no
+   * active `.ydoc` (a room deleted meanwhile, or an orphan): callers stat.
+   *
+   * This default lists the whole tenant and slices it. S3 and Azure override
+   * it so one call reads a bounded number of keys from the backend.
+   */
+  async listRoomsPage(tenant, { cursor = null, limit = 200 } = {}) {
+    const ids = (await this.listRooms(tenant)).sort();
+    let start = 0;
+    if (cursor != null) {
+      let hi = ids.length;
+      while (start < hi) {
+        const mid = (start + hi) >>> 1;
+        if (ids[mid] <= cursor) start = mid + 1; else hi = mid;
+      }
+    }
+    const page = ids.slice(start, start + limit);
+    return { ids: page, cursor: start + limit < ids.length ? page[page.length - 1] : null };
   }
 
   /** Cross-tenant: [{ tenant, roomId }]. Used by the server sweep only. */
@@ -222,6 +342,7 @@ class RoomStorageBase {
   }
 
   async _copyRoomToArchive(tenant, roomId, { deleteSource, op }) {
+    if (deleteSource) this._invalidateRoomAcl(tenant, roomId);
     const archivedAt = new Date().toISOString();
     let copied = false;
     for (const { kind } of ARTIFACT_CATALOG) {
@@ -240,10 +361,12 @@ class RoomStorageBase {
       try { await this._deleteKey(srcKey); }
       catch (err) { this._onPartialOp(op, { roomId, kind, err }); }
     }
+    if (deleteSource) this._invalidateRoomAcl(tenant, roomId);
     if (copied) await this._writeArchiveMarker(tenant, roomId, archivedAt);
   }
 
   async restoreRoom(tenant, roomId) {
+    this._invalidateRoomAcl(tenant, roomId);
     for (const { kind } of ARTIFACT_CATALOG) {
       const srcKey = this._keyForArtifact(tenant, roomId, kind, { archived: true });
       const dstKey = this._keyForArtifact(tenant, roomId, kind);
@@ -255,6 +378,7 @@ class RoomStorageBase {
       catch (err) { this._onPartialOp('restore', { roomId, kind, err }); }
     }
     await this._deleteArchiveMarker(tenant, roomId);
+    this._invalidateRoomAcl(tenant, roomId);
   }
 
   /** Archived rooms in ONE tenant: [{ id, archivedAt }]. */
@@ -322,6 +446,7 @@ class RoomStorageBase {
    */
   async migrateLegacyFlatRooms({ tenant, owner = null } = {}) {
     if (!tenant) throw new Error('migrateLegacyFlatRooms: tenant is required');
+    this._invalidateAcl(); // rare whole-namespace move: drop the listing ACL cache
     const ids = await this._listLegacyFlatRoomIds();
     let moved = 0;
     for (const id of ids) {
@@ -373,6 +498,7 @@ class RoomStorageBase {
       await this._deleteLegacyFlatArchiveMarker(id);
       moved++;
     }
+    this._invalidateAcl();
     return moved;
   }
 

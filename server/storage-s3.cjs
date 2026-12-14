@@ -26,6 +26,9 @@ const {
 } = require('@aws-sdk/client-s3');
 
 const { RoomStorageBase } = require('./room-storage.cjs');
+
+// Backend list calls (1000 keys each) one listRoomsPage call may make.
+const LIST_PAGE_MAX_CALLS = 5;
 const {
   sanitize,
   ARTIFACT_KIND_YDOC,
@@ -158,6 +161,41 @@ class S3StorageBackend extends RoomStorageBase {
       cmd.MetadataDirective = 'REPLACE';
     }
     await this.client.send(new CopyObjectCommand(cmd));
+  }
+
+  /**
+   * One page of room ids (see RoomStorageBase.listRoomsPage). Resumes after
+   * the cursor key with StartAfter and reads at most LIST_PAGE_MAX_CALLS
+   * backend pages of 1000 keys, so one call is bounded however many keys
+   * the tenant holds. The cursor is the last key consumed.
+   */
+  async listRoomsPage(tenant, { cursor = null, limit = 200 } = {}) {
+    const t = sanitize(tenant);
+    const prefix = this._listPrefix(false, t);
+    if (cursor != null && (typeof cursor !== 'string' || !cursor.startsWith(prefix))) {
+      throw new Error('listRoomsPage: cursor does not belong to this tenant');
+    }
+    const ids = [];
+    let startAfter = cursor == null ? undefined : cursor;
+    for (let calls = 0; calls < LIST_PAGE_MAX_CALLS; calls++) {
+      const res = await this.client.send(new ListObjectsV2Command({
+        Bucket: this.bucket,
+        Prefix: prefix,
+        StartAfter: startAfter,
+        MaxKeys: 1000,
+      }));
+      const contents = res.Contents || [];
+      for (const obj of contents) {
+        const parsed = this._parseActiveKey(obj.Key, ARTIFACT_KIND_YDOC);
+        if (parsed && parsed.tenant === t) {
+          ids.push(parsed.roomId);
+          if (ids.length >= limit) return { ids, cursor: obj.Key };
+        }
+      }
+      if (!res.IsTruncated || contents.length === 0) return { ids, cursor: null };
+      startAfter = contents[contents.length - 1].Key;
+    }
+    return { ids, cursor: startAfter };
   }
 
   // ── Naming ──────────────────────────────────────────────────────────────
