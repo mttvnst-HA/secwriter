@@ -124,6 +124,8 @@ describe('collab session with an over-budget block', () => {
       yStore.get('a').set('type', 'note');
       yStore.get('big').set('type', 'note');
       yStore.get('big').delete('level');
+      // A peer-typed scalar is validated on this path too.
+      yStore.get('big').set('revision', 5);
     });
     expect(() => yBlocksToArray(yOrder, yStore)).toThrow();
 

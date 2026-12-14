@@ -168,7 +168,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
     if (live) {
       try {
         const m = live.getMap('meta');
-        return { locked: !!m.get('locked'), lockedBy: m.get('lockedBy') || null };
+        return { locked: !!m.get('locked'), lockedBy: listingMetaString(m.get('lockedBy')) };
       } catch { /* fall through to persisted bytes */ }
     }
     if (ydocBytes) {
@@ -177,7 +177,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
       try {
         Y.applyUpdate(tmp, ydocBytes);
         const m = tmp.getMap('meta');
-        return { locked: !!m.get('locked'), lockedBy: m.get('lockedBy') || null };
+        return { locked: !!m.get('locked'), lockedBy: listingMetaString(m.get('lockedBy')) };
       } catch {
         // Non-Yjs bytes (or decode failure) — treat as unlocked rather than brick.
         return { locked: false, lockedBy: null };

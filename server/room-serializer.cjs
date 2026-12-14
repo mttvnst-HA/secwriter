@@ -235,24 +235,125 @@ function serializeCopy(ydoc, ydocBytes) {
   const secXml = _withSgmlParseGuard(createSgmlParseGuard(), () => _serializeSEC(blocks, meta));
   const secBytes = _encodeWindows1252(secXml);
 
-  // 3. Comments sidecar
-  const commentsObj = _readComments(yComments);
-  const commentsArray = Object.values(commentsObj);
-  const commentsJson = JSON.stringify({ version: 1, comments: commentsArray });
+  // 3. Comments sidecar, cut to MAX_SIDECAR_JSON_CHARS.
+  const trimmed = [];
+  const commentsArray = boundComments(Object.values(_readComments(yComments)));
+  if (commentsArray.trimmed) trimmed.push('comments');
+  const commentsJson = JSON.stringify({ version: 1, comments: commentsArray.kept });
 
   // 4. Lint sidecar (#150, #140). yLint stores entries keyed by block-html
   // fingerprint. yLintIgnored + yLintMutedNlp carry persistent ignore state
   // (#140). serializeLintSidecar builds v1 when ignore maps are empty, v2
   // when either has entries. Persisted only when there is non-trivial data —
   // empty payload returns null so planArtifactWrites skips the kind entirely.
+  // Over MAX_SIDECAR_JSON_CHARS the payload is null and an empty lint
+  // sidecar is written; the .ydoc and .SEC are unaffected.
   const lintPayload = serializeLintSidecar(yLint, yLintIgnored, yLintMutedNlp);
-  const hasLint = (lintPayload.good && lintPayload.good.length > 0) ||
-                  (lintPayload.bad && Object.keys(lintPayload.bad).length > 0) ||
-                  (lintPayload.ignoredFindings && lintPayload.ignoredFindings.length > 0) ||
-                  (lintPayload.mutedNlpRules && lintPayload.mutedNlpRules.length > 0);
-  const lintJson = hasLint ? JSON.stringify(lintPayload) : null;
+  if (!lintPayload) trimmed.push('lint');
+  const hasLint = !!lintPayload && (
+    (lintPayload.good && lintPayload.good.length > 0) ||
+    (lintPayload.bad && Object.keys(lintPayload.bad).length > 0) ||
+    (lintPayload.ignoredFindings && lintPayload.ignoredFindings.length > 0) ||
+    (lintPayload.mutedNlpRules && lintPayload.mutedNlpRules.length > 0));
+  // Over budget, write an empty payload so an older, larger sidecar is
+  // replaced rather than left in storage.
+  const lintJson = hasLint ? JSON.stringify(lintPayload)
+    : (lintPayload ? null : JSON.stringify({ v: 1, good: '', bad: {} }));
 
-  return { ydocBytes, secBytes, commentsJson, lintJson };
+  return { ydocBytes, secBytes, commentsJson, lintJson, trimmed };
+}
+
+// ── Sidecar size budget ───────────────────────────────────────────────────
+//
+// The 8 MiB cap covers the encoded Y.Doc only. A peer chooses the shape of
+// the comments and lint maps, so the JSON built from them is bounded here:
+// each sidecar is at most MAX_SIDECAR_JSON_CHARS characters.
+const MAX_SIDECAR_JSON_CHARS = 8 * 1024 * 1024;
+const MAX_LINT_DEPTH = 6;
+const MAX_LINT_STRING_CHARS = 64 * 1024;
+const LINT_FINGERPRINT_LEN = 24;
+
+/**
+ * Keep the comments (and, in the last one kept, the entries) that fit in
+ * MAX_SIDECAR_JSON_CHARS. Each entry is measured on its own, so no single
+ * JSON.stringify call here is larger than one entry.
+ */
+function boundComments(comments) {
+  const kept = [];
+  let used = 32;
+  for (const c of comments) {
+    const { entries, ...head } = c;
+    let cost = JSON.stringify(head).length + 16;
+    if (used + cost > MAX_SIDECAR_JSON_CHARS) return { kept, trimmed: true };
+    const keptEntries = [];
+    for (const e of entries) {
+      const eCost = JSON.stringify(e).length + 1;
+      if (used + cost + eCost > MAX_SIDECAR_JSON_CHARS) {
+        kept.push({ ...head, entries: keptEntries });
+        return { kept, trimmed: true };
+      }
+      cost += eCost;
+      keptEntries.push(e);
+    }
+    used += cost;
+    kept.push({ ...head, entries: keptEntries });
+  }
+  return { kept, trimmed: false };
+}
+
+class LintOverBudget extends Error {}
+
+function chargeLint(budget, n) {
+  budget.left -= n;
+  if (budget.left < 0) throw new LintOverBudget();
+}
+
+/**
+ * Copy a peer-written lint value, keeping only JSON data: plain objects,
+ * arrays, bounded strings, finite numbers, booleans and null, nested at most
+ * MAX_LINT_DEPTH deep. Anything else (BigInt, typed arrays, shared types) is
+ * dropped. Charges the value's JSON length to budget.
+ */
+function lintJsonValue(v, depth, budget) {
+  if (v === null || typeof v === 'boolean') { chargeLint(budget, 5); return v; }
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v)) return undefined;
+    chargeLint(budget, String(v).length);
+    return v;
+  }
+  if (typeof v === 'string') {
+    if (v.length > MAX_LINT_STRING_CHARS) return undefined;
+    chargeLint(budget, JSON.stringify(v).length);
+    return v;
+  }
+  if (!v || typeof v !== 'object' || depth >= MAX_LINT_DEPTH) return undefined;
+  if (Array.isArray(v)) {
+    chargeLint(budget, 2);
+    const out = [];
+    for (const x of v) {
+      const y = lintJsonValue(x, depth + 1, budget);
+      if (y !== undefined) { chargeLint(budget, 1); out.push(y); }
+    }
+    return out;
+  }
+  const proto = Object.getPrototypeOf(v);
+  if (proto !== Object.prototype && proto !== null) return undefined;
+  chargeLint(budget, 2);
+  const out = {};
+  for (const [k, x] of Object.entries(v)) {
+    if (k === '__proto__') continue;
+    const y = lintJsonValue(x, depth + 1, budget);
+    if (y !== undefined) { chargeLint(budget, JSON.stringify(k).length + 2); out[k] = y; }
+  }
+  return out;
+}
+
+function lintFindingList(v, budget) {
+  return Array.isArray(v) ? lintJsonValue(v, 1, budget) : [];
+}
+
+function lintString(v) {
+  return typeof v === 'string' && v.length <= MAX_LINT_STRING_CHARS ? v : undefined;
 }
 
 // ── Lint sidecar serializer ───────────────────────────────────────────────
@@ -273,26 +374,44 @@ function serializeCopy(ydoc, ydocBytes) {
  * @param {import('yjs').Map} yLint
  * @param {import('yjs').Map} yLintIgnored
  * @param {import('yjs').Map} yLintMutedNlp
- * @returns {{ v: number, good: string, bad: object, ignoredFindings?: Array, mutedNlpRules?: Array }}
+ * Peers choose every value in these maps, so only the expected shape is
+ * copied (see lintJsonValue). Returns null when the payload would exceed
+ * MAX_SIDECAR_JSON_CHARS.
+ *
+ * @returns {{ v: number, good: string, bad: object, ignoredFindings?: Array, mutedNlpRules?: Array } | null}
  */
 function serializeLintSidecar(yLint, yLintIgnored, yLintMutedNlp) {
+  try {
+    return buildLintSidecar(yLint, yLintIgnored, yLintMutedNlp, { left: MAX_SIDECAR_JSON_CHARS });
+  } catch (err) {
+    if (err instanceof LintOverBudget) return null;
+    throw err;
+  }
+}
+
+function buildLintSidecar(yLint, yLintIgnored, yLintMutedNlp, budget) {
   // ── v1 base (mirrors readLint in src/lib/collab.js) ───────────────────
   const goodParts = [];
   const bad = {};
   if (yLint && typeof yLint.forEach === 'function') {
     yLint.forEach((entry, fingerprint) => {
       if (!entry || typeof entry !== 'object') return;
+      // The client decoder reads `good` in fixed 24-char slices, so a key of
+      // any other length would misalign every fingerprint after it.
+      if (fingerprint.length !== LINT_FINGERPRINT_LEN) return;
       if (entry.kind === 'good') {
+        chargeLint(budget, LINT_FINGERPRINT_LEN);
         goodParts.push(fingerprint);
       } else if (entry.kind === 'bad') {
         // Project to { g, n, c } only — mirror src/lib/lint-sidecar.js's
         // encodeSidecar. The raw entry includes the internal `kind: 'bad'` discriminator
         // which leaks into the sidecar contract if passed through verbatim, and the
         // client decoder ignores it. Also strip any future per-entry metadata.
+        chargeLint(budget, LINT_FINGERPRINT_LEN + 20);
         bad[fingerprint] = {
-          g: entry.g,
-          n: entry.n,
-          c: entry.c,
+          g: lintFindingList(entry.g, budget),
+          n: lintFindingList(entry.n, budget),
+          c: lintFindingList(entry.c, budget),
         };
       }
     });
@@ -307,16 +426,23 @@ function serializeLintSidecar(yLint, yLintIgnored, yLintMutedNlp) {
   if (yLintIgnored && typeof yLintIgnored.forEach === 'function') {
     yLintIgnored.forEach((v, k) => {
       if (!v || typeof v !== 'object') return;
-      if (typeof k !== 'string') return;
+      if (typeof k !== 'string' || k.length > MAX_LINT_STRING_CHARS) return;
+      // Same checks as decodeSidecarV2, which drops any other entry.
+      const ruleId = lintString(v.ruleId);
+      const blockHash = lintString(v.blockHash);
+      const match = lintString(v.match);
+      if (ruleId === undefined || blockHash === undefined || match === undefined) return;
+      if (typeof v.ts !== 'number' || !Number.isFinite(v.ts)) return;
       const entry = {
         ignoreKey: k,
-        ruleId: v.ruleId,
-        blockHash: v.blockHash,
-        match: v.match,
+        ruleId,
+        blockHash,
+        match,
         ts: v.ts,
-        authorId: v.authorId || '',
+        authorId: lintString(v.authorId) || '',
       };
       if (v.tombstone === true) entry.tombstone = true;
+      chargeLint(budget, JSON.stringify(entry).length + 1);
       ignored.push(entry);
     });
   }
@@ -325,12 +451,15 @@ function serializeLintSidecar(yLint, yLintIgnored, yLintMutedNlp) {
   if (yLintMutedNlp && typeof yLintMutedNlp.forEach === 'function') {
     yLintMutedNlp.forEach((v, k) => {
       if (!v || typeof v !== 'object') return;
+      if (typeof k !== 'string' || k.length > MAX_LINT_STRING_CHARS) return;
+      if (typeof v.ts !== 'number' || !Number.isFinite(v.ts)) return;
       const entry = {
         ruleId: k,
         ts: v.ts,
-        authorId: v.authorId || '',
+        authorId: lintString(v.authorId) || '',
       };
       if (v.tombstone === true) entry.tombstone = true;
+      chargeLint(budget, JSON.stringify(entry).length + 1);
       muted.push(entry);
     });
   }

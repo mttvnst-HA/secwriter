@@ -147,9 +147,11 @@ function createCollabServer(config) {
       if (!hpDoc || !hpDoc.awareness) return [];
       const users = [];
       hpDoc.awareness.getStates().forEach((state) => {
-        if (state.user && state.user.id && state.user.name) {
-          users.push({ id: state.user.id, name: state.user.name, color: state.user.color || '#888' });
-        }
+        if (users.length >= MAX_ROSTER_USERS) return;
+        // beforeHandleAwareness already keeps only bounded strings; check
+        // again so the listing never emits another type.
+        const user = state && sanitizeAwarenessState(state).user;
+        if (user) users.push({ id: user.id, name: user.name, color: user.color || '#888' });
       });
       return users;
     } catch {
@@ -593,6 +595,7 @@ function createCollabServer(config) {
       quiet: true,
       onLoadDocument,
       beforeSync,
+      beforeHandleAwareness,
       async onAuthenticate(data) {
         try {
           const ctx = await onAuthenticate(data);
@@ -1003,6 +1006,74 @@ function startFromEnv() {
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
   return server;
+}
+
+// ── Awareness (presence) ─────────────────────────────────────────────────
+//
+// Every connection, a read-only viewer's included, sends awareness frames,
+// and Hocuspocus relays them to the room and keeps them for later joiners.
+// Before a frame is applied, each state is cut down to the fields the client
+// reads, as bounded strings, and a connection may only set or clear the
+// client ids it introduced itself.
+const MAX_AWARENESS_ID_CHARS = 256;
+const MAX_AWARENESS_NAME_CHARS = 256;
+const MAX_AWARENESS_COLOR_CHARS = 64;
+const MAX_AWARENESS_CLIENTS_PER_CONNECTION = 4;
+const MAX_ROSTER_USERS = 100;
+
+function awarenessString(v, max) {
+  return typeof v === 'string' && v.length > 0 && v.length <= max ? v : undefined;
+}
+
+/** Keep only `user: { id, name, color? }` and `cursor: { blockId, index } | null`. */
+function sanitizeAwarenessState(state) {
+  const out = {};
+  if (!state || typeof state !== 'object') return out;
+  const u = state.user;
+  if (u && typeof u === 'object') {
+    const id = awarenessString(u.id, MAX_AWARENESS_ID_CHARS);
+    const name = awarenessString(u.name, MAX_AWARENESS_NAME_CHARS);
+    if (id && name) {
+      out.user = { id, name };
+      const color = awarenessString(u.color, MAX_AWARENESS_COLOR_CHARS);
+      if (color) out.user.color = color;
+    }
+  }
+  const c = state.cursor;
+  if (c && typeof c === 'object') {
+    const blockId = awarenessString(c.blockId, MAX_AWARENESS_ID_CHARS);
+    out.cursor = blockId && Number.isSafeInteger(c.index) && c.index >= 0
+      ? { blockId, index: c.index }
+      : null;
+  } else if (c === null) {
+    out.cursor = null;
+  }
+  return out;
+}
+
+function awarenessOwner(document, clientId) {
+  for (const conn of document.getConnections()) {
+    if (document.getClients(conn).has(clientId)) return conn;
+  }
+  return null;
+}
+
+async function beforeHandleAwareness({ document, connection, states, removedClients }) {
+  if (!connection) return;
+  let owned = document.getClients(connection).size;
+  for (const [clientId, state] of states) {
+    const owner = awarenessOwner(document, clientId);
+    if (owner && owner !== connection) { states.delete(clientId); continue; }
+    if (!owner) {
+      if (owned >= MAX_AWARENESS_CLIENTS_PER_CONNECTION) { states.delete(clientId); continue; }
+      owned++;
+    }
+    states.set(clientId, sanitizeAwarenessState(state));
+  }
+  for (const clientId of removedClients) {
+    const owner = awarenessOwner(document, clientId);
+    if (owner && owner !== connection) removedClients.delete(clientId);
+  }
 }
 
 module.exports = { createCollabServer, startFromEnv, MAX_DOC_BYTES, MAX_WS_MESSAGE_BYTES };

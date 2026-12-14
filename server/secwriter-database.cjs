@@ -234,8 +234,9 @@ class SecWriterDatabase extends Database {
         // the room shows on /health instead of silently not persisting.
         throw new Error(`document exceeds ${this.maxDocBytes} byte cap`);
       }
-      const artifacts = await serializeRoom(document);
+      const { trimmed, ...artifacts } = await serializeRoom(document);
       stopClock();
+      if (trimmed && trimmed.length) this.log.warn('persist.sidecarTrimmed', { roomId: documentName, sidecars: trimmed });
       const { tenant, roomId } = splitCompositeDocName(documentName);
       await this.storage.writeRoom(tenant, roomId, artifacts);
       health.persistFailures = 0;
