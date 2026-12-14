@@ -49,6 +49,7 @@ const { resolveRole, pendingInviteTtlMs, normalizeEmail } = require('./auth/auth
 const { SecWriterDatabase } = require('./secwriter-database.cjs');
 const { createAclMutex } = require('./acl-mutex.cjs');
 const { promotePending } = require('./promote-pending.cjs');
+const { scanUpdate, countDoc, MAX_DOC_STRUCTS, MAX_DOC_TYPES } = require('./ydoc-limits.cjs');
 
 // Hard caps. A single spec section is O(100KB) of text; 8 MB gives plenty of
 // headroom for Y.Doc overhead + revision history without letting a runaway
@@ -67,6 +68,28 @@ const MAX_WS_MESSAGE_BYTES = 2 * MAX_DOC_BYTES;
 // deadline without authenticating, the socket is terminated.
 const MAX_PREAUTH_BYTES = 64 * 1024;
 const WS_AUTH_TIMEOUT_MS = 30000;
+
+// Post-auth per-socket bounds (all rooms multiplexed on one socket share
+// them). Outbound: replies and broadcasts are queued in this process while the
+// peer does not read, so a socket whose unsent data would pass
+// MAX_WS_BUFFERED_BYTES (room for one full-document reply plus live traffic)
+// is terminated. Inbound: a token bucket on messages and bytes, so one socket
+// cannot queue unbounded work; honest typing is a few frames per keystroke.
+const MAX_WS_BUFFERED_BYTES = 3 * MAX_DOC_BYTES;
+const WS_MSG_BURST = 2000;
+const WS_MSG_PER_SEC = 200;
+const WS_BYTES_BURST = 2 * MAX_WS_MESSAGE_BYTES;
+const WS_BYTES_PER_SEC = MAX_DOC_BYTES;
+// Sync step 1 makes the server encode and send the document's state (the
+// whole document for an empty state vector); a sync step 2 from a read-only
+// connection makes it snapshot the whole document. Both draw on one budget.
+// A provider sends a step 1 (and, as a viewer, one step 2) per document it
+// opens; a reconnect is a new socket. Allow a small burst per socket, then
+// one per SYNC_STEP1_REFILL_MS, and never while an earlier reply to the same
+// socket is still largely unsent.
+const SYNC_STEP1_BURST = 4;
+const SYNC_STEP1_REFILL_MS = 10000;
+const SYNC_STEP1_MAX_BUFFERED = MAX_DOC_BYTES;
 
 const DEBOUNCE_MS = 500;
 
@@ -419,6 +442,11 @@ function createCollabServer(config) {
     const docSizes = new WeakMap();
     const measure = (st, document) => {
       st.bytes = Y.encodeStateAsUpdate(document).byteLength;
+      // Heap cost follows struct and nested-type counts, not bytes
+      // (ydoc-limits.cjs); tracked as upper bounds like `bytes`.
+      const counts = countDoc(document);
+      st.structs = counts.structs;
+      st.types = counts.types;
       st.measuredAt = Date.now();
       st.stale = false;
     };
@@ -501,7 +529,38 @@ function createCollabServer(config) {
       }
       return growth;
     };
+    // Per-socket sync step 1 budget (see SYNC_STEP1_*). Keyed by the raw
+    // socket, so every document multiplexed on it shares one budget.
+    const step1Budgets = new WeakMap();
+    const admitSyncStep1 = (connection) => {
+      const ws = connection.webSocket;
+      if (!ws) return true;
+      if (ws.bufferedAmount > SYNC_STEP1_MAX_BUFFERED) return false;
+      const now = Date.now();
+      let b = step1Budgets.get(ws);
+      if (!b) {
+        b = { tokens: SYNC_STEP1_BURST, at: now };
+        step1Budgets.set(ws, b);
+      }
+      b.tokens = Math.min(SYNC_STEP1_BURST, b.tokens + (now - b.at) / SYNC_STEP1_REFILL_MS);
+      b.at = now;
+      if (b.tokens < 1) return false;
+      b.tokens -= 1;
+      return true;
+    };
     const beforeSync = async ({ document, documentName, connection, type, payload }) => {
+      // 0 = sync step 1: a request for state, refused past its budget. The
+      // throw makes Hocuspocus skip the encode; the socket is terminated so
+      // the peer reconnects (rate limited at upgrade) instead of looping.
+      // A sync step 2 on a read-only connection is never merged, but
+      // Hocuspocus answers it by snapshotting the whole document, so it
+      // draws on the same budget.
+      if (connection && (type === 0 || (type === 1 && connection.readOnly))) {
+        if (admitSyncStep1(connection)) return;
+        log.warn('ws.sync-step1-refused', { roomId: documentName, type });
+        try { connection.webSocket.terminate(); } catch { /* gone */ }
+        throw new Error('sync budget exceeded');
+      }
       // 1 = sync step 2, 2 = update (y-protocols); step 1 carries no content.
       if ((type !== 1 && type !== 2) || !connection || connection.readOnly) return;
       let st = docSizes.get(document);
@@ -514,16 +573,29 @@ function createCollabServer(config) {
         docSizes.set(document, st);
       }
       let growth;
-      try { growth = growthBound(payload, document); } catch { growth = Infinity; }
-      if (st.stale || (st.bytes + growth > MAX_DOC_BYTES && Date.now() - st.measuredAt >= REMEASURE_MS)) {
+      let counts;
+      try {
+        counts = scanUpdate(payload);
+        // SecWriter never uses sub-documents; refuse any.
+        growth = counts.subdocs > 0 ? Infinity : growthBound(payload, document);
+      } catch {
+        growth = Infinity;
+        counts = { structs: Infinity, types: Infinity };
+      }
+      const over = () => st.bytes + growth > MAX_DOC_BYTES
+        || st.structs + counts.structs > MAX_DOC_STRUCTS
+        || st.types + counts.types > MAX_DOC_TYPES;
+      if (st.stale || (over() && Date.now() - st.measuredAt >= REMEASURE_MS)) {
         measure(st, document);
       }
-      if (st.bytes + growth <= MAX_DOC_BYTES) {
+      if (!over()) {
         st.bytes += growth;
+        st.structs += counts.structs;
+        st.types += counts.types;
         return;
       }
       connection.readOnly = true;
-      log.warn('doc.size-refused', { roomId: documentName, bytes: st.bytes, update: payload.byteLength, cap: MAX_DOC_BYTES });
+      log.warn('doc.size-refused', { roomId: documentName, bytes: st.bytes, structs: st.structs, types: st.types, update: payload.byteLength, cap: MAX_DOC_BYTES });
       try { connection.sendStateless(JSON.stringify({ type: 'doc-size-limit', cap: MAX_DOC_BYTES })); } catch { /* socket gone */ }
     };
 
@@ -710,9 +782,39 @@ function createCollabServer(config) {
         // (the bundled Server does exactly this; see hocuspocus-server.cjs
         // open/message/close hooks). Without the pump the connection never
         // syncs (onAuthenticate/onLoadDocument never fire).
+        // Outbound bound (MAX_WS_BUFFERED_BYTES). Every Hocuspocus reply and
+        // broadcast to this socket goes through conn.send, so a peer that
+        // stops reading is cut off before its queue can grow past the cap.
+        const rawSend = conn.send.bind(conn);
+        conn.send = (data, ...rest) => {
+          const len = data && typeof data.byteLength === 'number' ? data.byteLength
+            : (typeof data === 'string' ? Buffer.byteLength(data) : 0);
+          if (conn.bufferedAmount + len > MAX_WS_BUFFERED_BYTES) {
+            log.warn('ws.send-buffer-exceeded', { ip, buffered: conn.bufferedAmount });
+            conn.terminate();
+            return;
+          }
+          rawSend(data, ...rest);
+        };
         const clientConnection = hocuspocus.handleConnection(conn, req, { remoteAddress: ip });
+        // Inbound budget (WS_MSG_* / WS_BYTES_*): token buckets on messages
+        // and bytes for this socket. Past either, the socket is terminated.
+        let msgTokens = WS_MSG_BURST;
+        let byteTokens = WS_BYTES_BURST;
+        let bucketAt = Date.now();
         conn.on('message', (data) => {
+          if (conn.readyState !== WS.OPEN) return; // terminated: drop the rest
           const bytes = Array.isArray(data) ? Buffer.concat(data) : data;
+          const now = Date.now();
+          const dt = (now - bucketAt) / 1000;
+          bucketAt = now;
+          msgTokens = Math.min(WS_MSG_BURST, msgTokens + dt * WS_MSG_PER_SEC) - 1;
+          byteTokens = Math.min(WS_BYTES_BURST, byteTokens + dt * WS_BYTES_PER_SEC) - bytes.length;
+          if (msgTokens < 0 || byteTokens < 0) {
+            log.warn('ws.inbound-budget', { ip });
+            conn.terminate();
+            return;
+          }
           clientConnection.handleMessage(new Uint8Array(bytes));
         });
         // Pre-auth bounds (see MAX_PREAUTH_BYTES). ws attached its own 'data'

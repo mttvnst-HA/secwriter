@@ -98,6 +98,7 @@ import { rewriteForTrackChanges, docHasInlineRevisions, TC_RESOLVE_META } from '
 import { sanitizePasteText } from '../lib/paste-sanitize.js';
 import { resolvePmContextAt } from '../lib/pm-context.js';
 import { useBlockLinting } from './useBlockLinting.js';
+import { isFragmentWithinBudget } from '../lib/ytext-delta.js';
 
 /**
  * 1i-b.1 — migrationPartial detection. A block whose html slot is still
@@ -302,6 +303,13 @@ function PmEditableBlock({
     return isLegacyYTextSlot(yHtmlSlot);
   }, [yHtmlSlot]);
 
+  // A peer-written fragment over the formatting budget (ytext-delta.js) is
+  // never bound: y-prosemirror's toDelta() costs runs x every active
+  // attribute key, so binding it could freeze or crash this tab. Keyed by the
+  // slot, so a replaced slot is checked afresh.
+  const [overBudgetSlot, setOverBudgetSlot] = useState(null);
+  const isOverBudget = overBudgetSlot !== null && overBudgetSlot === yHtmlSlot;
+
   // ── Mount: create EditorView wired to the block's Y.XmlFragment ─────────
   useEffect(() => {
     if (!containerRef.current) return;
@@ -319,6 +327,30 @@ function PmEditableBlock({
     if (!isXmlFragmentSlot(yXml)) {
       return;
     }
+    if (isOverBudget) return;
+    if (!isFragmentWithinBudget(yXml)) {
+      setOverBudgetSlot(yXml);
+      return;
+    }
+    // Re-check after every remote change, BEFORE y-prosemirror sees it: this
+    // observer is registered ahead of the binding's (Yjs calls deep observers
+    // in registration order), and destroying the view first makes the
+    // binding's own observer return without calling toDelta().
+    let boundView = null;
+    const onRemoteChange = (_events, transaction) => {
+      if (transaction.local || !boundView) return;
+      if (isFragmentWithinBudget(yXml)) return;
+      const v = boundView;
+      boundView = null;
+      if (onUpdateDebounceRef.current) {
+        clearTimeout(onUpdateDebounceRef.current);
+        onUpdateDebounceRef.current = null;
+      }
+      v.destroy();
+      if (viewRef.current === v) viewRef.current = null;
+      setOverBudgetSlot(yXml);
+    };
+    yXml.observeDeep(onRemoteChange);
     yXmlFragmentRef.current = yXml;
 
     const handleSlashSelect = (type) => {
@@ -611,6 +643,7 @@ function PmEditableBlock({
     });
 
     viewRef.current = view;
+    boundView = view;
     // Arm new-block discard for a block that mounted as a fresh, empty block.
     // Until the user types, Escape / click-outside will remove it. Reset
     // hasEditedRef so a re-mount (e.g. 1d migration broker slot swap) starts
@@ -629,6 +662,8 @@ function PmEditableBlock({
         clearTimeout(onUpdateDebounceRef.current);
         onUpdateDebounceRef.current = null;
       }
+      yXml.unobserveDeep(onRemoteChange);
+      boundView = null;
       view.destroy();
       viewRef.current = null;
       yXmlFragmentRef.current = null;
@@ -640,7 +675,7 @@ function PmEditableBlock({
     // block mount race — when the slot first appears or its identity flips
     // (1d migration broker), we re-mount the EditorView against the new shape.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [block.id, yStore, editable, yMapBound, isMigrationPartial]);
+  }, [block.id, yStore, editable, yMapBound, isMigrationPartial, isOverBudget]);
 
   // ── Auto-focus on first mount when block.isNew ───────────────────────────
   // 1f.7 (#47) — replaces the legacy contentEditable `needsFocus` path (that
@@ -1123,6 +1158,25 @@ function PmEditableBlock({
         <span className="banner-text">
           This block needs re-migration. The room is partially migrated;
           contact your operator to re-run conversion.
+        </span>
+      </div>
+    );
+  }
+
+  // Fragment over the formatting budget: not editable here (see
+  // isOverBudget). Same non-editing placeholder shape as the banner above.
+  if (isOverBudget) {
+    return (
+      <div
+        data-block-id={block.id}
+        id={`block-${block.id}`}
+        className="migration-partial-banner"
+        role="alert"
+      >
+        <span className="banner-icon" aria-hidden="true">&#9888;</span>
+        <span className="banner-text">
+          This block has more formatting than the editor can safely open.
+          Contact your operator to repair it.
         </span>
       </div>
     );

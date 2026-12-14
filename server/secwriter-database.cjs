@@ -18,6 +18,7 @@
 const Y = require('yjs');
 const { Database } = require('@hocuspocus/extension-database');
 const { splitCompositeDocName } = require('./storage-shared.cjs');
+const { assertSnapshotWithinLimits, countDoc, withinLimits, MAX_DOC_STRUCTS, MAX_DOC_TYPES } = require('./ydoc-limits.cjs');
 
 // Store back-off. serializeRoom runs synchronously on the event loop every
 // room shares, and Hocuspocus re-arms a store after every accepted update, so
@@ -158,9 +159,24 @@ class SecWriterDatabase extends Database {
     const { tenant, roomId } = splitCompositeDocName(documentName);
     const roomData = await this.storage.readRoom(tenant, roomId);
     if (!roomData || !roomData.ydocBytes) return null;
-    return roomData.ydocBytes instanceof Uint8Array
+    const bytes = roomData.ydocBytes instanceof Uint8Array
       ? roomData.ydocBytes
       : new Uint8Array(roomData.ydocBytes);
+    // Refuse to materialize a snapshot over the byte cap or the struct /
+    // type limits (heap cost, ydoc-limits.cjs), or one holding sub-documents.
+    // Throwing fails this load (the connection is closed) WITHOUT handing
+    // Hocuspocus an empty doc, which it would then store over the room.
+    if (bytes.byteLength > this.maxDocBytes) {
+      this.log.error('fetch.refused', { roomId: documentName, bytes: bytes.byteLength, cap: this.maxDocBytes });
+      throw new Error(`stored document exceeds ${this.maxDocBytes} byte cap`);
+    }
+    try {
+      assertSnapshotWithinLimits(bytes);
+    } catch (err) {
+      this.log.error('fetch.refused', { roomId: documentName, err: err.message });
+      throw err;
+    }
+    return bytes;
   }
 
   // Resolves to true iff the room was durably written, false if the store was
@@ -233,6 +249,11 @@ class SecWriterDatabase extends Database {
         // Throw into the catch so the refusal counts in persistFailures and
         // the room shows on /health instead of silently not persisting.
         throw new Error(`document exceeds ${this.maxDocBytes} byte cap`);
+      }
+      const counts = countDoc(document);
+      if (!withinLimits(counts)) {
+        this.log.warn('flush.refused', { roomId: documentName, ...counts, maxStructs: MAX_DOC_STRUCTS, maxTypes: MAX_DOC_TYPES });
+        throw new Error('document exceeds struct/type limits');
       }
       const artifacts = await serializeRoom(document);
       stopClock();

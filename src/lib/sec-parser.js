@@ -486,8 +486,25 @@ export function parseSEC(xmlString) {
     }
 
     if (tag === 'REF') {
-      // Parse structured reference block: ORG + RID/RTL entries
-      const orgElem = elem.querySelector('ORG');
+      // Parse structured reference block: ORG + RID/RTL entries.
+      // The ORG is read from this REF's own children only (the only shape in
+      // reference/UFGS_M), or from a revision wrapper directly under it. A
+      // descendant query would also find the ORG of a REF nested through
+      // NTE, which renders again as its own block below, so N nested REFs
+      // would copy one ORG's text N times into the output.
+      const findOrg = (parent) => {
+        for (const c of parent.children) if (c.tagName === 'ORG') return c;
+        return null;
+      };
+      let orgElem = findOrg(elem);
+      if (!orgElem) {
+        for (const c of elem.children) {
+          if (c.tagName === 'ADD' || c.tagName === 'CHG' || c.tagName === 'DEL') {
+            orgElem = findOrg(c);
+            if (orgElem) break;
+          }
+        }
+      }
       const orgText = orgElem ? elemToHtmlNoTab(orgElem) : '';
       const entries = [];
 
