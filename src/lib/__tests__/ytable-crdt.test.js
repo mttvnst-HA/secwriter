@@ -178,3 +178,14 @@ describe('cell text slot that is not a Y.Text', () => {
     expect(yStructureToTable(yMap).rows[0].map((c) => c.text)).toEqual(['', '', '', 'D2']);
   });
 });
+
+describe('applyTableCellEdits keeps formatting where the html puts it', () => {
+  it('plain text typed after a bold word stays plain', () => {
+    const doc = new Y.Doc();
+    const yMap = new Y.Map();
+    doc.getMap('store').set('t', yMap);
+    tableToYStructure(yMap, { columns: 1, rows: [[{ text: '<b>Bold</b>', colspan: 1 }]] });
+    applyTableCellEdits(yMap, [{ row: 0, cell: 0, html: '<b>Bold</b> plain' }]);
+    expect(yStructureToTable(yMap).rows[0][0].text).toBe('<b>Bold</b> plain');
+  });
+});
