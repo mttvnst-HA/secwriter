@@ -107,7 +107,13 @@ describe('http-handler error boundary', () => {
     const secret = 'json-body-cap-secret';
     // Any storage access means the body was accepted and handed to the route.
     const touched = [];
-    const storage = new Proxy({}, { get: (_t, k) => async () => { touched.push(k); return null; } });
+    const storage = new Proxy({}, {
+      get: (_t, k) => async () => {
+        touched.push(k);
+        // POST /rooms lists the tenant for its room quota.
+        return k === 'listRoomsPage' ? { ids: [], cursor: null } : null;
+      },
+    });
     const noAuth = await startServer({ storage });
     const jwtAuth = await startServer({ storage, authProvider: createAuthJwt({ secret }) });
     // Valid token, foreign tenant, no room membership.

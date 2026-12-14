@@ -50,6 +50,8 @@ const { SecWriterDatabase } = require('./secwriter-database.cjs');
 const { createAclMutex } = require('./acl-mutex.cjs');
 const { promotePending } = require('./promote-pending.cjs');
 const { scanUpdate, countDoc, MAX_DOC_STRUCTS, MAX_DOC_TYPES } = require('./ydoc-limits.cjs');
+const { ResidentBudget, estimateHeapBytes, defaultResidentBudgetBytes, defaultTenantShare } = require('./resident-budget.cjs');
+const { createRoomQuota } = require('./room-quota.cjs');
 
 // Hard caps. A single spec section is O(100KB) of text; 8 MB gives plenty of
 // headroom for Y.Doc overhead + revision history without letting a runaway
@@ -143,7 +145,32 @@ function createCollabServer(config) {
     // test exercising warm-doc-across-reconnect can widen this past WS connect
     // latency to stay deterministic under parallel load.
     hocuspocusDebounceMs = DEBOUNCE_MS,
+    // Heap budget (bytes) for the sum of all resident documents
+    // (resident-budget.cjs). Defaults to SIM_MAX_RESIDENT_HEAP_MB, else 60% of
+    // V8's heap limit.
+    residentBudgetBytes = defaultResidentBudgetBytes(),
   } = config;
+
+  // Process-wide budget for resident documents: a load or an update that would
+  // take the estimated heap of all resident docs past it is refused. Under
+  // auth, one tenant may use at most SIM_MAX_RESIDENT_TENANT_SHARE (default
+  // half) of it, so a single tenant cannot shut the others out.
+  const residentBudget = new ResidentBudget({
+    maxBytes: residentBudgetBytes,
+    tenantShare: authProvider.requiresAuth ? defaultTenantShare(0.5) : 1,
+  });
+  {
+    const oneMaxDoc = estimateHeapBytes({ bytes: MAX_DOC_BYTES, structs: MAX_DOC_STRUCTS, types: MAX_DOC_TYPES });
+    if (residentBudget.tenantMaxBytes < oneMaxDoc) {
+      log.warn('resident-budget.small', {
+        budgetBytes: residentBudget.maxBytes, tenantBudgetBytes: residentBudget.tenantMaxBytes, maxDocEstimateBytes: oneMaxDoc,
+        hint: 'a room at the per-document limits cannot be opened; raise the heap (--max-old-space-size) or SIM_MAX_RESIDENT_HEAP_MB',
+      });
+    }
+  }
+  // Room quotas, shared by POST /rooms and the first store of a room a
+  // WebSocket session created (room-quota.cjs).
+  const roomQuota = createRoomQuota({ storage, requiresAuth: !!authProvider.requiresAuth, log });
 
   // #128 (Task 8.3): Hocuspocus is the relay, unconditionally. The legacy
   // y-websocket setupWSConnection path is gone. The historic `useHocuspocus`
@@ -392,6 +419,8 @@ function createCollabServer(config) {
       revokeLiveSessions,
       withAclLock,
       maxDocBytes: MAX_DOC_BYTES,
+      residentBudget,
+      roomQuota,
       authProvider,
       allowedOrigin,
       allowedHosts,
@@ -408,7 +437,7 @@ function createCollabServer(config) {
   // The upgrade handler installed here is the ONLY WS listener on httpServer.
   function buildHocuspocus() {
     const onAuthenticate = buildOnAuthenticate({ authProvider, storage });
-    const database = new SecWriterDatabase({ storage, roomHealth, maxDocBytes: MAX_DOC_BYTES, log });
+    const database = new SecWriterDatabase({ storage, roomHealth, maxDocBytes: MAX_DOC_BYTES, log, residentBudget, roomQuota });
 
     // Live-doc size cap. maxPayload bounds one frame, but many frames could
     // still grow the in-memory Y.Doc without limit (the flush check only stops
@@ -449,6 +478,7 @@ function createCollabServer(config) {
       st.types = counts.types;
       st.measuredAt = Date.now();
       st.stale = false;
+      residentBudget.set(st.name, estimateHeapBytes(st));
     };
     const growthBound = (update, document) => {
       const { structs, ds } = Y.decodeUpdate(update);
@@ -565,7 +595,7 @@ function createCollabServer(config) {
       if ((type !== 1 && type !== 2) || !connection || connection.readOnly) return;
       let st = docSizes.get(document);
       if (!st) {
-        st = {};
+        st = { name: documentName };
         measure(st, document);
         document.on('update', (_u, origin) => {
           if (!origin || origin.source !== 'connection') st.stale = true;
@@ -589,10 +619,23 @@ function createCollabServer(config) {
         measure(st, document);
       }
       if (!over()) {
-        st.bytes += growth;
-        st.structs += counts.structs;
-        st.types += counts.types;
-        return;
+        const next = { bytes: st.bytes + growth, structs: st.structs + counts.structs, types: st.types + counts.types };
+        // Process-wide: the sum over every resident doc stays in budget.
+        if (residentBudget.tryCharge(documentName, estimateHeapBytes(next))) {
+          st.bytes = next.bytes;
+          st.structs = next.structs;
+          st.types = next.types;
+          return;
+        }
+        // The server, not this document, is out of memory budget: refuse the
+        // update (not merged, not broadcast), tell the client, and close the
+        // socket. The provider reconnects with backoff and resends its
+        // unsynced state, which is admitted once the budget has room; no
+        // connection is left read-only.
+        log.warn('doc.resident-budget-refused', { roomId: documentName, used: residentBudget.used, cap: residentBudget.maxBytes });
+        try { connection.sendStateless(JSON.stringify({ type: 'server-busy' })); } catch { /* socket gone */ }
+        try { connection.webSocket.close(1013, 'server busy'); } catch { /* gone */ }
+        throw new Error('resident document budget exceeded');
       }
       connection.readOnly = true;
       log.warn('doc.size-refused', { roomId: documentName, bytes: st.bytes, structs: st.structs, types: st.types, update: payload.byteLength, cap: MAX_DOC_BYTES });
@@ -619,6 +662,11 @@ function createCollabServer(config) {
         // inside ensureMigrated before any mutation, so the .ydoc we write here is always
         // backed up first (§6 ordering).
         if (result && result.skipped === false) {
+          // The migration rewrote the substrate: charge the resident budget
+          // for the migrated doc, not the pre-migration snapshot fetch saw.
+          residentBudget.set(documentName, estimateHeapBytes({
+            bytes: Y.encodeStateAsUpdate(document).byteLength, ...countDoc(document),
+          }));
           // Deliberately do NOT thread `instance` here (unlike flushRoom's
           // omission, which is safe for a different reason — see its own
           // comment). Verified empirically against @hocuspocus/server@4.3.0:
@@ -872,6 +920,8 @@ function createCollabServer(config) {
     const built = buildHocuspocus();
     hocuspocusInstance = built.hocuspocus;
     hocuspocusDatabase = built.database;
+    const inst = built.hocuspocus;
+    residentBudget.setResidentNames(() => [...inst.documents.keys(), ...inst.loadingDocuments.keys()]);
   }
 
   /**

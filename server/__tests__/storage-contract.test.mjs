@@ -92,6 +92,35 @@ function azureFactory() {
       }
       return { async *[Symbol.asyncIterator]() { for (const m of matches) yield m; } };
     },
+    // One level under `prefix` (virtual directories), paged like the SDK.
+    listBlobsByHierarchy(delimiter, opts) {
+      const prefix = (opts && opts.prefix) || '';
+      const dirs = new Set();
+      for (const k of blobs.keys()) {
+        if (!k.startsWith(prefix)) continue;
+        const i = k.indexOf(delimiter, prefix.length);
+        if (i >= 0) dirs.add(k.slice(0, i + 1));
+      }
+      const sorted = [...dirs].sort();
+      return {
+        byPage({ continuationToken, maxPageSize }) {
+          let at = continuationToken ? Number(continuationToken) : 0;
+          return {
+            async next() {
+              const slice = sorted.slice(at, at + maxPageSize);
+              at += slice.length;
+              return {
+                done: false,
+                value: {
+                  segment: { blobPrefixes: slice.map((name) => ({ name })), blobItems: [] },
+                  continuationToken: at < sorted.length ? String(at) : '',
+                },
+              };
+            },
+          };
+        },
+      };
+    },
   };
   return {
     backend: new AzureStorageBackend({ containerClient: container }),
@@ -135,10 +164,14 @@ function s3Factory() {
   });
   s3Mock.on(ListObjectsV2Command).callsFake(async (input) => {
     const prefix = input.Prefix || '';
+    // Like S3: lexical order, StartAfter, MaxKeys (default 1000).
+    const keys = [...objects.keys()]
+      .filter(k => k.startsWith(prefix) && (input.StartAfter == null || k > input.StartAfter))
+      .sort();
+    const max = input.MaxKeys || 1000;
     return {
-      Contents: [...objects.keys()]
-        .filter(k => k.startsWith(prefix))
-        .map(Key => ({ Key })),
+      Contents: keys.slice(0, max).map(Key => ({ Key })),
+      IsTruncated: keys.length > max,
     };
   });
   s3Mock.on(CopyObjectCommand).callsFake(async (input) => {
@@ -228,6 +261,32 @@ for (const { name, factory } of BACKENDS) {
       await backend.writeRoom(T, 'bravo', { ydocBytes: Buffer.from([2]), secBytes: null, commentsJson: null });
       const rooms = (await backend.listRooms(T)).sort();
       assert.deepStrictEqual(rooms, ['alpha', 'bravo']);
+      // listRoomsPage: bounded pages that together cover the tenant only.
+      for (const id of ['c1', 'c2', 'c3', 'c4', 'c5']) {
+        await backend.writeRoom(T, id, { ydocBytes: Buffer.from([1]), secBytes: Buffer.from('s'), commentsJson: '[]' });
+      }
+      await backend.writeRoom('other', 'foreign', { ydocBytes: Buffer.from([1]), secBytes: null, commentsJson: null });
+      const seen = [];
+      let cursor = null;
+      let calls = 0;
+      do {
+        const page = await backend.listRoomsPage(T, { cursor, limit: 3 });
+        assert.ok(page.ids.length <= 3);
+        seen.push(...page.ids);
+        cursor = page.cursor;
+        assert.ok(++calls <= 5, 'paging did not terminate');
+      } while (cursor != null);
+      assert.deepStrictEqual(seen.sort(), ['alpha', 'bravo', 'c1', 'c2', 'c3', 'c4', 'c5']);
+    });
+
+    it('readAclCached sees in-process ACL writes and deletes at once', async () => {
+      await backend.writeAclIfAbsent(T, 'acl1', { ownerId: 'u1', roles: {} });
+      assert.strictEqual((await backend.readAclCached(T, 'acl1')).ownerId, 'u1');
+      await backend.writeAcl(T, 'acl1', { ownerId: 'u1', roles: { u2: 'viewer' } });
+      assert.deepStrictEqual((await backend.readAclCached(T, 'acl1')).roles, { u2: 'viewer' });
+      await backend.writeRoom(T, 'acl1', { ydocBytes: Buffer.from([1]), secBytes: null, commentsJson: null });
+      await backend.deleteRoom(T, 'acl1');
+      assert.strictEqual(await backend.readAclCached(T, 'acl1'), null);
     });
 
     it('statRoom returns null for unknown, object for existing', async () => {

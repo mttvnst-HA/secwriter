@@ -422,6 +422,16 @@ export function useCollabSession({
           ttl: 0, // sticky: user dismisses manually
         });
       },
+      onServerBusy: () => {
+        // The server is out of memory for open documents. It closed this
+        // connection; the provider reconnects and resends unsaved edits.
+        pushToastRef.current?.({
+          kind: 'warn',
+          title: 'Server busy',
+          body: 'The server is at capacity. Your recent edits are kept on this device and will sync when it reconnects.',
+          ttl: 8000,
+        });
+      },
     });
 
     sessionRef.current = session;

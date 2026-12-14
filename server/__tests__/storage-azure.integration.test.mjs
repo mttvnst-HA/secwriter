@@ -230,6 +230,30 @@ describe('AzureStorageBackend (integration — real @azure/storage-blob SDK)', {
     assert.deepStrictEqual(rooms, expected);
   });
 
+  it('listRoomsPage pages one entry per room via the real hierarchy listing', async () => {
+    const expected = [];
+    for (let i = 0; i < 25; i++) {
+      const id = `pg-${String(i).padStart(3, '0')}`;
+      expected.push(id);
+      await backend.writeRoom(T, id, { ydocBytes: Buffer.from([1]), secBytes: Buffer.from('s'), commentsJson: '[]' });
+    }
+    await backend.writeRoom('other', 'foreign', { ydocBytes: Buffer.from([1]), secBytes: null, commentsJson: null });
+    await backend.archiveRoom(T, 'pg-000');
+    await backend.writeRoom(T, 'pg-000', { ydocBytes: Buffer.from([1]), secBytes: null, commentsJson: null });
+    const seen = [];
+    let cursor = null;
+    let calls = 0;
+    do {
+      const page = await backend.listRoomsPage(T, { cursor, limit: 10 });
+      assert.ok(page.ids.length <= 10);
+      seen.push(...page.ids);
+      cursor = page.cursor;
+      assert.ok(++calls <= 4, 'paging did not terminate');
+    } while (cursor != null);
+    assert.deepStrictEqual(seen.sort(), expected);
+    assert.equal(calls, 3);
+  });
+
   it('listRooms excludes archive/ prefix entries', async () => {
     await backend.writeRoom(T, 'live-a', {
       ydocBytes: Buffer.from([1]),

@@ -1095,6 +1095,7 @@ export function createCollabSession({
   onStatusChange,
   onAuthScope,  // #239: (scope:'readonly'|'read-write') => void — provider auth scope
   onServerSizeLimit,  // ({ cap:number }) => void: server refused an update over its live-doc cap
+  onServerBusy,  // () => void: server refused an update for lack of memory and is reconnecting this client
 }) {
   const ydoc = new Y.Doc();
   const yOrder = ydoc.getArray('order');
@@ -1282,6 +1283,7 @@ export function createCollabSession({
       let msg;
       try { msg = JSON.parse(payload); } catch { return; }
       if (msg && msg.type === 'doc-size-limit') onServerSizeLimit?.({ cap: Number(msg.cap) || 0 });
+      else if (msg && msg.type === 'server-busy') onServerBusy?.();
     },
     ...(wsPolyfill ? { WebSocketPolyfill: wsPolyfill } : {}),
   });
