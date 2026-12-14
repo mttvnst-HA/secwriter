@@ -87,6 +87,11 @@ class RoomStorageBase {
     return { ydocBytes, secBytes, commentsJson, lintJson };
   }
 
+  /** `.ydoc` bytes only (or null) — the room listing needs nothing else. */
+  async readYdoc(tenant, roomId) {
+    return this._getBytes(this._keyForArtifact(tenant, roomId, ARTIFACT_KIND_YDOC));
+  }
+
   /** Cheap single-artifact ACL read — used by authorize() before any doc load. */
   async readAcl(tenant, roomId) {
     const key = this._keyForArtifact(tenant, roomId, ARTIFACT_KIND_ACL);

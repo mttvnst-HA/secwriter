@@ -70,6 +70,49 @@ const REF_EMBED = 5;
 const REF_FORMAT = 6;
 const REF_TYPE = 7;
 
+// Format budget for one text node: format items (each one is a run boundary
+// for toDelta(), whatever its key) and simultaneously active keys of ANY name.
+function createFormatBudget() {
+  const active = new Set();
+  let items = 0;
+  return {
+    format(key, value) {
+      if (++items > MAX_TEXT_RUNS) throw new TextDeltaBudgetError('text exceeds formatting run limit');
+      if (value === null) {
+        active.delete(key);
+      } else {
+        active.add(key);
+        if (active.size > MAX_TEXT_ATTRS) throw new TextDeltaBudgetError('text exceeds formatting attribute limit');
+      }
+    },
+  };
+}
+
+/**
+ * Throw TextDeltaBudgetError when `yText` is over the run / attribute
+ * budget, counting every format key (not only rendered ones). Returns the
+ * number of format items, so a caller can also bound a whole fragment.
+ * @param {import('yjs').Text} yText  Y.Text or Y.XmlText
+ * @returns {number}
+ */
+export function checkTextBudget(yText) {
+  if (!yText || yText._start === undefined) return 0;
+  const budget = createFormatBudget();
+  let items = 0;
+  let embeds = 0;
+  for (let n = yText._start; n !== null; n = n.right) {
+    if (n.deleted) continue;
+    const ref = n.content.getRef();
+    if (ref === REF_FORMAT) {
+      budget.format(n.content.key, n.content.value);
+      items++;
+    } else if (ref === REF_EMBED || ref === REF_TYPE) {
+      if (++embeds > MAX_TEXT_RUNS) throw new TextDeltaBudgetError('text exceeds formatting run limit');
+    }
+  }
+  return items + embeds;
+}
+
 /**
  * @param {import('yjs').Text} yText  Y.Text or Y.XmlText
  * @param {(key: string) => boolean} keepKey  attribute keys to materialize
@@ -80,6 +123,10 @@ export function readTextDelta(yText, keepKey) {
   if (!yText.doc || yText._start === undefined) return yText.toDelta();
   const ops = [];
   const attrs = new Map();
+  // Budget over EVERY format item and active key, kept or not: other readers
+  // of the same node (y-prosemirror's toDelta() in the editor) materialize
+  // all of them, so a node of unknown keys must not read as cheap here.
+  const budget = createFormatBudget();
   let str = '';
   const push = (op) => {
     if (ops.length >= MAX_TEXT_RUNS) throw new TextDeltaBudgetError('text exceeds formatting run limit');
@@ -105,6 +152,7 @@ export function readTextDelta(yText, keepKey) {
         push({ insert: c.getContent()[0] });
         break;
       case REF_FORMAT:
+        budget.format(c.key, c.value);
         if (!keepKey(c.key)) break;
         packStr();
         if (c.value === null) {
@@ -120,4 +168,44 @@ export function readTextDelta(yText, keepKey) {
   }
   packStr();
   return ops;
+}
+
+// Nodes (elements + text nodes) one bound fragment may hold. A block is one
+// paragraph; real fragments hold a handful.
+export const MAX_FRAGMENT_NODES = 10000;
+
+/**
+ * True when a peer-written Y.XmlFragment is cheap enough to hand to
+ * y-prosemirror, whose binding calls `toDelta()` (runs x ALL active keys) on
+ * every text node. Counts every format key, not only schema marks, caps each
+ * text node like readTextDelta, and caps the whole fragment's nodes and
+ * format items. Walks the item lists directly (no toArray/toDelta copies).
+ * @param {import('yjs').XmlFragment} yXml
+ * @returns {boolean}
+ */
+export function isFragmentWithinBudget(yXml) {
+  let nodes = 0;
+  let formatItems = 0;
+  const stack = [yXml];
+  try {
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (++nodes > MAX_FRAGMENT_NODES) return false;
+      if (typeof node.nodeName !== 'string' && typeof node.toDelta === 'function') {
+        formatItems += checkTextBudget(node);
+        if (formatItems > MAX_TEXT_RUNS) return false;
+        continue;
+      }
+      if (node._start === undefined) continue;
+      for (let n = node._start; n !== null; n = n.right) {
+        if (n.deleted || n.content.getRef() !== REF_TYPE) continue;
+        stack.push(n.content.type);
+        if (stack.length > MAX_FRAGMENT_NODES) return false;
+      }
+    }
+  } catch (err) {
+    if (err instanceof TextDeltaBudgetError) return false;
+    throw err;
+  }
+  return true;
 }

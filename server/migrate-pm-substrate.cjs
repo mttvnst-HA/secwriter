@@ -330,6 +330,10 @@ function boundedToDelta(yText) {
   if (!yText.doc || yText._start === undefined) return yText.toDelta();
   const ops = [];
   const attrs = new Map();
+  // Every format item and active key counts, kept or not (as in
+  // ytext-delta.js): a node of unknown keys is not cheap for other readers.
+  const allActive = new Set();
+  let formatItems = 0;
   let str = '';
   const push = (op) => {
     if (ops.length >= MAX_TEXT_RUNS) throw new Error('text exceeds formatting run limit');
@@ -351,13 +355,18 @@ function boundedToDelta(yText) {
     } else if (ref === 5 || ref === 7) {
       packStr();
       push({ insert: c.getContent()[0] });
-    } else if (ref === 6 && LEGACY_ATTR_KEYS.has(c.key)) {
-      packStr();
-      if (c.value === null) {
-        attrs.delete(c.key);
-      } else {
-        attrs.set(c.key, c.value);
-        if (attrs.size > MAX_TEXT_ATTRS) throw new Error('text exceeds formatting attribute limit');
+    } else if (ref === 6) {
+      if (++formatItems > MAX_TEXT_RUNS) throw new Error('text exceeds formatting run limit');
+      if (c.value === null) allActive.delete(c.key);
+      else if (allActive.add(c.key).size > MAX_TEXT_ATTRS) throw new Error('text exceeds formatting attribute limit');
+      if (LEGACY_ATTR_KEYS.has(c.key)) {
+        packStr();
+        if (c.value === null) {
+          attrs.delete(c.key);
+        } else {
+          attrs.set(c.key, c.value);
+          if (attrs.size > MAX_TEXT_ATTRS) throw new Error('text exceeds formatting attribute limit');
+        }
       }
     }
   }

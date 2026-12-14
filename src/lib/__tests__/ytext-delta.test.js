@@ -10,6 +10,7 @@ import { describe, it, expect } from 'vitest';
 import * as Y from 'yjs';
 import {
   readTextDelta, TextDeltaBudgetError, MAX_TEXT_RUNS, MAX_TEXT_ATTRS, MAX_MARK_ATTR_CHARS, withRenderBudget,
+  checkTextBudget, isFragmentWithinBudget,
 } from '../ytext-delta.js';
 import { yTextToHtml } from '../ytext-html.js';
 import { pmFragmentToHtml } from '../pmdoc-html.js';
@@ -49,17 +50,48 @@ describe('readTextDelta', () => {
     expect(readTextDelta(new Y.Text(), keep)).toEqual([]);
   });
 
-  it('renders legacy Y.Text with thousands of overlapping unknown keys in linear time', () => {
+  it('ignores short-lived unknown keys in linear time, but budgets overlapping ones (reader + editor check)', () => {
     const doc = new Y.Doc();
     const t = doc.getText('t');
-    overlappingKeys(t, 2000, (i) => `k${i}`);
+    t.insert(0, 'x'.repeat(2000));
+    for (let i = 0; i < 2000; i += 2) t.format(i, 1, { [`k${i}`]: {} });
     t.format(0, 5, { bold: true });
     // The unbounded path (runs x keys inside toDelta) must never run.
     t.toDelta = () => { throw new Error('unbounded toDelta() called'); };
     const t0 = Date.now();
-    const html = yTextToHtml(t);
+    expect(yTextToHtml(t)).toBe(`<b>xxxxx</b>${'x'.repeat(1995)}`);
     expect(Date.now() - t0).toBeLessThan(1000);
-    expect(html).toBe(`<b>xxxxx</b>${'x'.repeat(1995)}`);
+
+    // Thousands of simultaneously active unknown keys: none is rendered, but
+    // y-prosemirror's toDelta() would copy all of them per run, so the
+    // reader and the editor's pre-bind check both treat the node as over
+    // budget.
+    const bomb = new Y.Doc().getText('t');
+    overlappingKeys(bomb, 2000, (i) => `k${i}`);
+    bomb.toDelta = () => { throw new Error('unbounded toDelta() called'); };
+    expect(() => yTextToHtml(bomb)).toThrow(TextDeltaBudgetError);
+    expect(() => checkTextBudget(bomb)).toThrow(TextDeltaBudgetError);
+
+    const bdoc = new Y.Doc();
+    const frag = bdoc.getXmlFragment('f');
+    const p = new Y.XmlElement('paragraph');
+    frag.insert(0, [p]);
+    const xt = new Y.XmlText();
+    p.insert(0, [xt]);
+    xt.insert(0, 'hello');
+    xt.format(0, 2, { bold: {} });
+    expect(isFragmentWithinBudget(frag)).toBe(true);
+    overlappingKeys(xt, MAX_TEXT_ATTRS + 1, (i) => `zz${i}`);
+    expect(isFragmentWithinBudget(frag)).toBe(false);
+    // Many format boundaries on unknown keys: over the run budget.
+    const runs = new Y.Doc().getXmlFragment('f');
+    const p2 = new Y.XmlElement('paragraph');
+    runs.insert(0, [p2]);
+    const xt2 = new Y.XmlText();
+    p2.insert(0, [xt2]);
+    xt2.applyDelta(Array.from({ length: MAX_TEXT_RUNS + 2 }, (_, i) => (
+      i % 2 ? { insert: 'x', attributes: { junk: true } } : { insert: 'x' })));
+    expect(isFragmentWithinBudget(runs)).toBe(false);
   });
 
   it('throws TextDeltaBudgetError past the active-key and run caps (v2 and legacy)', () => {
