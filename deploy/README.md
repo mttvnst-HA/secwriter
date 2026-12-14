@@ -67,6 +67,8 @@ Set these before `npm run build`. Vite inlines them into the JS bundle.
 | `SIM_LOG_FORMAT` | `json` | `text` |
 | `SIM_STORAGE_BACKEND` | `local` or `azure` | `local` |
 | `SIM_RATE_LIMIT_WS_PER_MIN` | `10` | `10` |
+| `SIM_WS_MAX_SOCKETS_PER_IP` | `100` | `100` |
+| `SIM_WS_MAX_SOCKETS` | `1000` | `1000` |
 | `SIM_RATE_LIMIT_HTTP_READ_PER_MIN` | `60` | `60` |
 | `SIM_RATE_LIMIT_HTTP_WRITE_PER_MIN` | `20` | `20` |
 | `SIM_TRUSTED_PROXIES` | `127.0.0.1,::1` | (empty) |
@@ -76,6 +78,7 @@ Set these before `npm run build`. Vite inlines them into the JS bundle.
 **Security notes:**
 - Keep `COLLAB_HOST=127.0.0.1`. Setting `0.0.0.0` exposes the server directly, bypassing TLS.
 - Rate limits are per client address. Behind a proxy the server only sees the proxy, so set `SIM_TRUSTED_PROXIES` to the proxy's address(es) (comma-separated IPs or CIDRs). For a request from a listed peer, the server keys on the right-most `X-Forwarded-For` entry that is not itself listed; from any other peer the header is ignored. The shipped nginx and Caddy configs overwrite `X-Forwarded-For` with the connecting client's address, so a client cannot inject its own value. Without `SIM_TRUSTED_PROXIES`, every user shares the proxy's single bucket. On a platform ingress (Render, Azure Container Apps), list the ingress address range instead; hops must be plain IP addresses (an `ip:port` hop falls back to the peer address). `/health` is not rate-limited.
+- Open WebSocket sockets are capped per client address (`SIM_WS_MAX_SOCKETS_PER_IP`) and in total (`SIM_WS_MAX_SOCKETS`); upgrades above either cap get 503. A socket that has not authenticated a document within 30 s, or sends more than 64 KiB before it does, is terminated.
 - Set `SIM_COLLAB_ORIGIN` to the exact origin (not `*`) to restrict CORS.
 - The Node.js server handles CORS headers. Do not add CORS headers in the proxy config — duplicate headers cause browser errors.
 
