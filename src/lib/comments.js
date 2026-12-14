@@ -283,11 +283,13 @@ export function getBlockComments(state, blockId) {
 // callers can map without a length check.
 //
 // Comments and text come from peers and run during render, so the work is
-// bounded: at most MAX_SEGMENT_COMMENTS comments are matched per call, an
+// bounded: at most MAX_SEGMENT_COMMENTS comments are matched per call (so
+// their first searches cost at most that many passes over the text), an
 // overlap skips straight past the claimed range it hit (found by binary
 // search, not a scan of every claimed range), and the characters searched
-// are charged to a budget linear in the text length. Comments past either
-// limit are left unhighlighted.
+// by retries after an overlap are charged to a budget linear in the text
+// length. Comments past the cap, and retries past the budget, are left
+// unhighlighted.
 export const MAX_SEGMENT_COMMENTS = 500;
 const SEGMENT_SEARCH_FACTOR = 16;
 const SEGMENT_SEARCH_BASE = 2000;
@@ -323,15 +325,17 @@ export function computeCommentSegments(text, blockComments) {
   const matches = []; // sorted by start, disjoint
   let budget = SEGMENT_SEARCH_FACTOR * text.length + SEGMENT_SEARCH_BASE;
   let considered = 0;
-  outer: for (const c of safe) {
+  for (const c of safe) {
     const needle = c?.highlightText;
     if (typeof needle !== 'string' || needle === '') continue;
     if (++considered > MAX_SEGMENT_COMMENTS) break;
     let from = 0;
+    let retry = false;
     while (from <= text.length) {
-      if (budget <= 0) break outer;
+      if (retry && budget <= 0) break;
       const idx = text.indexOf(needle, from);
-      budget -= (idx < 0 ? text.length : idx) - from + 1;
+      if (retry) budget -= (idx < 0 ? text.length : idx) - from + 1;
+      retry = true;
       if (idx < 0) break;
       const end = idx + needle.length;
       const hit = findOverlap(matches, idx, end);

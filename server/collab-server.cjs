@@ -395,6 +395,15 @@ function createCollabServer(config) {
     const SPLIT_BYTES = 32; // one split item: info, origin + right-origin ids, length
     const DS_RANGE_BYTES = 16; // one new range in the doc's own delete set
     const REMEASURE_MS = 1000;
+    // Content Yjs cannot apply yet (a delete range past the doc's state, a
+    // struct after a clock gap or on an unknown origin) is kept as pending
+    // and re-read on every later update, so its size multiplies the cost of
+    // every honest keystroke in the room. A client over the ordered socket
+    // only references what the server sent it, so honest pending content is
+    // rare and small; refuse frames that would pile up more than this.
+    const MAX_PENDING_DS_RANGES = 1024; // per frame
+    const MAX_PENDING_DS_BYTES = 64 * 1024; // already held, before adding more
+    const MAX_PENDING_STRUCT_BYTES = 256 * 1024;
     const docSizes = new WeakMap();
     const measure = (st, document) => {
       st.bytes = Y.encodeStateAsUpdate(document).byteLength;
@@ -421,11 +430,33 @@ function createCollabServer(config) {
           return true;
         }
       };
+      // Is `id` in the doc or in this update? If not, the struct naming it
+      // waits in pendingStructs.
+      const present = (id) => {
+        if (id.clock < Y.getState(document.store, id.client)) return true;
+        const a = own.get(id.client);
+        if (!a) return false;
+        const last = a[a.length - 1];
+        return id.clock >= a[0].id.clock && id.clock < last.id.clock + last.length;
+      };
+      let pendingStructs = false;
+      for (const [client, a] of own) {
+        if (a[0].id.clock > Y.getState(document.store, client)) pendingStructs = true; // clock gap
+      }
       let growth = update.byteLength;
       for (const s of structs) {
         if (s.origin && splits(s.origin, true)) growth += SPLIT_BYTES;
         if (s.rightOrigin && splits(s.rightOrigin, false)) growth += SPLIT_BYTES;
+        if ((s.origin && !present(s.origin)) || (s.rightOrigin && !present(s.rightOrigin))
+          || (s.parent && s.parent.client !== undefined && !present(s.parent))) {
+          pendingStructs = true;
+        }
       }
+      if (pendingStructs) {
+        const held = document.store.pendingStructs ? document.store.pendingStructs.update.byteLength : 0;
+        if (held + update.byteLength > MAX_PENDING_STRUCT_BYTES) return Infinity;
+      }
+      let pendingRanges = 0;
       for (const [client, ranges] of ds.clients) {
         const ss = document.store.clients.get(client);
         const known = ss ? Y.getState(document.store, client) : 0;
@@ -437,19 +468,24 @@ function createCollabServer(config) {
         // boundary struct per range.
         let prevEnd = -1;
         for (const { clock, len } of ranges) {
-          if (!(Number.isInteger(clock) && Number.isInteger(len) && len > 0 && clock >= prevEnd)) {
+          if (!(Number.isInteger(clock) && Number.isInteger(len) && len >= 0 && clock >= prevEnd)) {
             return Infinity;
           }
           prevEnd = clock + len;
         }
         for (const { clock, len } of ranges) {
           let live = clock + len > known; // pending: applied later, charge it
+          if (live && ++pendingRanges > MAX_PENDING_DS_RANGES) return Infinity;
           // Same walk Yjs does when it applies this range.
           for (let i = live ? 0 : Y.findIndexSS(ss, clock); !live && i < ss.length && ss[i].id.clock < clock + len; i++) {
             if (!ss[i].deleted) live = true;
           }
           if (live) growth += DS_RANGE_BYTES + 2 * SPLIT_BYTES;
         }
+      }
+      if (pendingRanges > 0 && document.store.pendingDs
+        && document.store.pendingDs.byteLength > MAX_PENDING_DS_BYTES) {
+        return Infinity;
       }
       return growth;
     };

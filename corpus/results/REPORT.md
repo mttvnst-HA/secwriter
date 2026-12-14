@@ -1,6 +1,6 @@
 # SecWriter Text Analysis Engine — Corpus Test Report
 
-Generated: 2026-12-03T17:07:37.271Z
+Generated: 2026-12-14T16:35:51.767Z
 
 ## 1. Calibration Results (Raw UFGS Master Text)
 

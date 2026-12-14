@@ -52,6 +52,15 @@ describe('computeCommentSegments cost bounds', () => {
     expect(claimed(computeCommentSegments(text, comments))).toEqual(referenceSegments(text, comments));
   });
 
+  it('still highlights a cell comment when many comments belong to other cells', () => {
+    // Table and ref blocks pass every comment on the block to each field.
+    const text = 'Provide anchor bolts per ASTM F1554 Grade 36. '.repeat(6);
+    const comments = Array.from({ length: 60 }, (_, i) => ({ id: `o${i}`, highlightText: `other cell text ${i}` }));
+    comments.push({ id: 'mine', highlightText: 'Grade 36' });
+    expect(claimed(computeCommentSegments(text, comments))).toEqual(referenceSegments(text, comments));
+    expect(claimed(computeCommentSegments(text, comments)).map((m) => m[2])).toEqual(['mine']);
+  });
+
   it('stays fast with thousands of one-char comments on a long repeated run', () => {
     const text = 'a'.repeat(200000);
     const comments = Array.from({ length: 5000 }, (_, i) => ({ id: `c${i}`, highlightText: 'a' }));

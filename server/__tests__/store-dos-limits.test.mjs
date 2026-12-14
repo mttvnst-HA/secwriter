@@ -100,6 +100,35 @@ describe('collab server cost bounds', () => {
     }
   });
 
+  it('refuses an update that would pile up pending delete ranges', async () => {
+    const storage = { readRoom: async () => null, writeRoom: async () => {}, readAcl: async () => null };
+    const srv = createCollabServer({ storage, useHocuspocus: true, migrationCoordinator: null });
+    await new Promise((r) => srv.httpServer.listen(0, '127.0.0.1', r));
+    const url = `ws://127.0.0.1:${srv.httpServer.address().port}`;
+    const doc = new Y.Doc();
+    const notices = [];
+    const prov = new HocuspocusProvider({
+      url, name: '_public/pendroom', document: doc, WebSocketPolyfill: WS,
+      onStateless: ({ payload }) => notices.push(payload),
+    });
+    try {
+      await waitFor(() => prov.synced);
+      prov.configuration.flushDelay = 0;
+      // Sorted, disjoint ranges for clocks the server has never seen: Yjs
+      // would hold all of them as pendingDs and re-read them on every update.
+      const ranges = Array.from({ length: 5000 }, (_, i) => [1000 + 2 * i, 1]);
+      prov.documentUpdateHandler(deleteSetUpdate(424242, ranges), null);
+      await waitFor(() => notices.length > 0);
+      assert.equal(JSON.parse(notices[0]).type, 'doc-size-limit');
+      assert.equal(srv.hocuspocus.documents.get('_public/pendroom').store.pendingDs, null);
+    } finally {
+      prov.destroy();
+      doc.destroy();
+      srv.cleanup?.();
+      srv.httpServer.close();
+    }
+  });
+
   it('serializeRoom leaves no observers on the live doc', async () => {
     const ydoc = new YC.Doc();
     seedRoomFromBlocks(ydoc, [{ id: 'b1', type: 'txt', part: 1, depth: 0, html: 'one <b>two</b>' }]);
@@ -173,5 +202,32 @@ describe('collab server cost bounds', () => {
     assert.equal(await pending, false);
     assert.ok(Date.now() - t0 < 1000, 'drain did not wait out the cooldown');
     assert.equal(roomHealth.get('tenantA/r').persistFailures, 3);
+  });
+
+  it('serializes stores one at a time across rooms and skips the cooldown of a deleted room', async () => {
+    const storage = { readRoom: async () => null, writeRoom: async () => {} };
+    const db = new SecWriterDatabase({ storage, roomHealth: new Map(), maxDocBytes: 8 * 1024 * 1024, log: { warn() {}, error() {} } });
+    const runs = [];
+    db._serializeRoom = async () => {
+      const start = Date.now();
+      while (Date.now() < start + 20) { /* 20 ms of CPU */ }
+      runs.push([start, Date.now()]);
+      throw new Error('store budget exceeded');
+    };
+    const ydoc = new YC.Doc();
+    // Two rooms storing at once: the second serialize starts only after the
+    // first ends plus a gap about as long as the first took.
+    await Promise.all(['tenantA/a', 'tenantA/b'].map((n) => db.store({ documentName: n, document: ydoc })));
+    assert.ok(runs[1][0] >= runs[0][1] + 15, `second started ${runs[1][0] - runs[0][1]} ms after the first ended`);
+
+    // Room a is now in a failure cooldown. A store queued behind an in-flight
+    // one must not sleep through it once the room is deleted.
+    const inFlight = db.store({ documentName: 'tenantA/a', document: ydoc });
+    const queued = db.store({ documentName: 'tenantA/a', document: ydoc });
+    db.markDeleted('tenantA/a');
+    const t0 = Date.now();
+    assert.equal(await inFlight, false);
+    assert.equal(await queued, false);
+    assert.ok(Date.now() - t0 < 100, `deleted room's stores took ${Date.now() - t0} ms`);
   });
 });
