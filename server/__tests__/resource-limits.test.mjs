@@ -377,7 +377,13 @@ describe('GET /rooms bounds', () => {
         assert.equal(ydocReads, 451, 'unchanged rooms were read again');
         // Cursors are sealed tokens: never a room id or storage key in the
         // clear, and a forged or altered one is refused.
-        for (const c of cursors) assert.ok(!/r\d{3}/.test(c) && !c.includes('/'), c);
+        // Check the decoded bytes, not the base64url text: random ciphertext
+        // can spell "r298" in base64 by chance.
+        for (const c of cursors) {
+          assert.ok(/^[A-Za-z0-9_-]+$/.test(c), c);
+          const raw = Buffer.from(c, 'base64url').toString('latin1');
+          for (const id of ['r199', 'r399', '_public/']) assert.ok(!raw.includes(id), c);
+        }
         const altered = cursors[0].slice(0, -4) + (cursors[0].endsWith('AAAA') ? 'BBBB' : 'AAAA');
         for (const c of [altered, 'r199', '../x', '_public/r199.ydoc']) {
           const res = await request(`${base}/rooms?cursor=${encodeURIComponent(c)}`);
