@@ -490,6 +490,17 @@ function attrsDelta(oldAttrs, newAttrs) {
   return hasChange ? delta : null;
 }
 
+// Y.Text gives an insert the formatting of the text just before it for any
+// key the insert does not name, so "<b>a</b>b" would store "b" as bold. Name
+// every known key, null where the html has none, so inserted text carries
+// exactly its own formatting.
+function explicitInsertAttrs(attrs) {
+  const out = {};
+  for (const key of NESTING_KEYS) out[key] = (attrs && attrs[key]) || null;
+  for (const key of AUX_KEYS) out[key] = (attrs && attrs[key]) || null;
+  return out;
+}
+
 /**
  * Apply an HTML string to a Y.Text instance using minimal CRDT operations.
  *
@@ -566,7 +577,7 @@ export function applyHtmlToYText(yText, newHtml) {
         // pos stays same — next chars shift down
         k += len;
       } else {
-        const attrs = newTuples[op.newIdx].attrs;
+        const attrs = explicitInsertAttrs(newTuples[op.newIdx].attrs);
         let str = newTuples[op.newIdx].char;
         let len = 1;
         // Group only single-code-unit chars: position advances one per
@@ -695,8 +706,7 @@ export function seedYTextFromHtml(yText, html) {
       else break;
     }
     const text = tuples.slice(runStart, runEnd).map(t => t.char).join('');
-    const hasAttrs = baseAttrs && Object.keys(baseAttrs).length > 0;
-    yText.insert(pos, text, hasAttrs ? baseAttrs : undefined);
+    yText.insert(pos, text, explicitInsertAttrs(baseAttrs));
     pos += text.length;
     runStart = runEnd;
   }

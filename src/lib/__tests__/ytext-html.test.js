@@ -433,3 +433,37 @@ describe('applyHtmlToYText with a peer embed in the Y.Text', () => {
     expect(yText.toDelta()).toEqual([{ insert: 'before after!' }]);
   });
 });
+
+describe('inserted text does not inherit neighbouring formatting', () => {
+  // Y.Text gives an insert with no attributes the formatting of the text just
+  // before it. Each inserted run must carry its own formatting, including the
+  // absence of formatting its neighbour has.
+  const cases = [
+    ['plain after bold', '<b>a</b>b'],
+    ['plain after bold, then bold', '<b>a</b>b<b>c</b>'],
+    ['bold after italic', '<i>a</i><b>b</b>'],
+    ['plain after a comment span', '<span class="mark-comment" data-comment-id="c1">a</span>b'],
+  ];
+
+  it.each(cases)('applyHtmlToYText: %s', (_name, html) => {
+    const ydoc = new Y.Doc();
+    const yText = ydoc.getText('t');
+    applyHtmlToYText(yText, html);
+    expect(htmlToAttrList(yTextToHtml(yText))).toEqual(htmlToAttrList(html));
+  });
+
+  it.each(cases)('seedYTextFromHtml: %s', (_name, html) => {
+    const ydoc = new Y.Doc();
+    const yText = ydoc.getText('t');
+    seedYTextFromHtml(yText, html);
+    expect(htmlToAttrList(yTextToHtml(yText))).toEqual(htmlToAttrList(html));
+  });
+
+  it('typing plain text after a bold word stays plain', () => {
+    const ydoc = new Y.Doc();
+    const yText = ydoc.getText('t');
+    applyHtmlToYText(yText, '<b>Bold</b>');
+    applyHtmlToYText(yText, '<b>Bold</b> plain');
+    expect(htmlToAttrList(yTextToHtml(yText))).toEqual(htmlToAttrList('<b>Bold</b> plain'));
+  });
+});

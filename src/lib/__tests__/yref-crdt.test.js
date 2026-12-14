@@ -116,3 +116,16 @@ describe('two-doc ref merge', () => {
     expect(r1.entries.length).toBe(r2.entries.length);
   });
 });
+
+describe('applyRefEdits keeps formatting where the html puts it', () => {
+  it('plain text typed after an italic title stays plain', () => {
+    const doc = new Y.Doc();
+    const yMap = new Y.Map();
+    doc.getMap('store').set('r', yMap);
+    const prev = { org: 'ASTM', entries: [{ rid: 'A1', rtl: '<i>Title</i>' }] };
+    refToYStructure(yMap, prev);
+    const next = { org: 'ASTM', entries: [{ rid: 'A1', rtl: '<i>Title</i> (2020)' }] };
+    applyRefEdits(yMap, prev, next);
+    expect(yStructureToRef(yMap).entries[0].rtl).toBe('<i>Title</i> (2020)');
+  });
+});
