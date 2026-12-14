@@ -381,6 +381,12 @@ function yTextToAttrList(yText) {
   return result;
 }
 
+// Most cells the LCS table may have (2 bytes each). Text in a slot can be
+// written by any peer, so the quadratic table is only built for the region
+// left after trimming the common prefix and suffix, and only when that region
+// is small enough; a bigger region is replaced as a whole.
+const MAX_LCS_CELLS = 4 * 1024 * 1024;
+
 /**
  * Compute LCS (Longest Common Subsequence) diff operations between two
  * character arrays. Returns an array of operations:
@@ -388,60 +394,75 @@ function yTextToAttrList(yText) {
  *   { type: 'delete', oldIdx }
  *   { type: 'insert', newIdx }
  *
- * Uses standard DP with Uint16Array rows for memory efficiency.
+ * The common prefix and suffix are kept without a table, so a change that
+ * leaves the characters alone (a formatting-only change) costs O(n). The
+ * remaining region uses standard DP with Uint16Array rows when it fits
+ * MAX_LCS_CELLS (and the 65535 counter width); otherwise it is deleted and
+ * reinserted, which keeps memory and time linear.
  *
  * @param {string[]} oldChars
  * @param {string[]} newChars
  * @returns {Array<{type: string, oldIdx?: number, newIdx?: number}>}
  */
 function lcsOps(oldChars, newChars) {
-  const m = oldChars.length;
-  const n = newChars.length;
+  const oldLen = oldChars.length;
+  const newLen = newChars.length;
+  let pre = 0;
+  while (pre < oldLen && pre < newLen && oldChars[pre] === newChars[pre]) pre++;
+  let suf = 0;
+  while (
+    suf < oldLen - pre && suf < newLen - pre
+    && oldChars[oldLen - 1 - suf] === newChars[newLen - 1 - suf]
+  ) suf++;
 
-  // Guard: Uint16Array overflows at 65535.  Fall back to a simple
-  // "delete all old, insert all new" edit script for oversized blocks.
-  if (m > 65535 || n > 65535) {
-    const ops = [];
-    for (let i = 0; i < m; i++) ops.push({ type: 'delete', oldIdx: i });
-    for (let j = 0; j < n; j++) ops.push({ type: 'insert', newIdx: j });
-    return ops;
-  }
+  const ops = [];
+  for (let k = 0; k < pre; k++) ops.push({ type: 'keep', oldIdx: k, newIdx: k });
 
-  // Build full LCS table for backtracking.
-  // Uint16Array for memory efficiency (capped at 65535 chars).
-  const table = [];
-  for (let i = 0; i <= m; i++) {
-    table[i] = new Uint16Array(n + 1);
-  }
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      if (oldChars[i - 1] === newChars[j - 1]) {
-        table[i][j] = table[i - 1][j - 1] + 1;
-      } else {
-        table[i][j] = table[i - 1][j] > table[i][j - 1] ? table[i - 1][j] : table[i][j - 1];
+  const m = oldLen - pre - suf;
+  const n = newLen - pre - suf;
+  if (m > 65535 || n > 65535 || (m + 1) * (n + 1) > MAX_LCS_CELLS) {
+    for (let i = 0; i < m; i++) ops.push({ type: 'delete', oldIdx: pre + i });
+    for (let j = 0; j < n; j++) ops.push({ type: 'insert', newIdx: pre + j });
+  } else if (m > 0 || n > 0) {
+    const a = (i) => oldChars[pre + i];
+    const b = (j) => newChars[pre + j];
+    const table = [];
+    for (let i = 0; i <= m; i++) {
+      table[i] = new Uint16Array(n + 1);
+    }
+    for (let i = 1; i <= m; i++) {
+      for (let j = 1; j <= n; j++) {
+        if (a(i - 1) === b(j - 1)) {
+          table[i][j] = table[i - 1][j - 1] + 1;
+        } else {
+          table[i][j] = table[i - 1][j] > table[i][j - 1] ? table[i - 1][j] : table[i][j - 1];
+        }
       }
     }
-  }
 
-  // Backtrack from table[m][n]
-  const ops = [];
-  let i = m;
-  let j = n;
-  while (i > 0 || j > 0) {
-    if (i > 0 && j > 0 && oldChars[i - 1] === newChars[j - 1]) {
-      ops.push({ type: 'keep', oldIdx: i - 1, newIdx: j - 1 });
-      i--;
-      j--;
-    } else if (j > 0 && (i === 0 || table[i][j - 1] >= table[i - 1][j])) {
-      ops.push({ type: 'insert', newIdx: j - 1 });
-      j--;
-    } else {
-      ops.push({ type: 'delete', oldIdx: i - 1 });
-      i--;
+    // Backtrack from table[m][n]
+    const mid = [];
+    let i = m;
+    let j = n;
+    while (i > 0 || j > 0) {
+      if (i > 0 && j > 0 && a(i - 1) === b(j - 1)) {
+        mid.push({ type: 'keep', oldIdx: pre + i - 1, newIdx: pre + j - 1 });
+        i--;
+        j--;
+      } else if (j > 0 && (i === 0 || table[i][j - 1] >= table[i - 1][j])) {
+        mid.push({ type: 'insert', newIdx: pre + j - 1 });
+        j--;
+      } else {
+        mid.push({ type: 'delete', oldIdx: pre + i - 1 });
+        i--;
+      }
     }
+    for (let k = mid.length - 1; k >= 0; k--) ops.push(mid[k]);
   }
 
-  ops.reverse();
+  for (let k = 0; k < suf; k++) {
+    ops.push({ type: 'keep', oldIdx: oldLen - suf + k, newIdx: newLen - suf + k });
+  }
   return ops;
 }
 
@@ -518,25 +539,51 @@ export function applyHtmlToYText(yText, newHtml) {
     // pos tracks current position in the Y.Text as we apply mutations
     let pos = 0;
 
-    for (const op of ops) {
+    // Consecutive ops of one kind (and, for keeps and inserts, the same
+    // attributes) are applied as one Yjs call, so a change spanning n
+    // characters costs O(n) rather than n separate operations.
+    let k = 0;
+    while (k < ops.length) {
+      const op = ops[k];
       if (op.type === 'keep') {
         // Check if formatting changed
-        const oldAttrs = oldTuples[op.oldIdx].attrs;
-        const newAttrs = newTuples[op.newIdx].attrs;
-        const delta = attrsDelta(oldAttrs, newAttrs);
-        if (delta) {
-          yText.format(pos, 1, delta);
+        const delta = attrsDelta(oldTuples[op.oldIdx].attrs, newTuples[op.newIdx].attrs);
+        const key = delta ? JSON.stringify(delta) : null;
+        let len = 1;
+        while (k + len < ops.length && ops[k + len].type === 'keep') {
+          const next = ops[k + len];
+          const d = attrsDelta(oldTuples[next.oldIdx].attrs, newTuples[next.newIdx].attrs);
+          if ((d ? JSON.stringify(d) : null) !== key) break;
+          len++;
         }
-        pos++;
+        if (delta) yText.format(pos, len, delta);
+        pos += len;
+        k += len;
       } else if (op.type === 'delete') {
-        yText.delete(pos, 1);
-        // pos stays same — next char shifts down
-      } else if (op.type === 'insert') {
+        let len = 1;
+        while (k + len < ops.length && ops[k + len].type === 'delete') len++;
+        yText.delete(pos, len);
+        // pos stays same — next chars shift down
+        k += len;
+      } else {
         const attrs = newTuples[op.newIdx].attrs;
+        let str = newTuples[op.newIdx].char;
+        let len = 1;
+        // Group only single-code-unit chars: position advances one per
+        // tuple, as it did when each char was inserted on its own.
+        while (
+          str.length === len && k + len < ops.length && ops[k + len].type === 'insert'
+          && newTuples[ops[k + len].newIdx].char.length === 1
+          && attrsEqual(newTuples[ops[k + len].newIdx].attrs, attrs)
+        ) {
+          str += newTuples[ops[k + len].newIdx].char;
+          len++;
+        }
         // Only pass attrs if non-empty
         const hasAttrs = Object.keys(attrs).length > 0;
-        yText.insert(pos, newTuples[op.newIdx].char, hasAttrs ? attrs : undefined);
-        pos++;
+        yText.insert(pos, str, hasAttrs ? attrs : undefined);
+        pos += len;
+        k += len;
       }
     }
   });

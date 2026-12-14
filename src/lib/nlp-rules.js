@@ -11,6 +11,29 @@ import { maskAbbreviationPeriods } from './nlp-abbrev.js';
 let nlp = null;
 let loadPromise = null;
 
+// Longest block text the linters scan (compliance-rules re-exports it). Block
+// text comes from collaborators and is scanned on the UI thread; the longest
+// block across reference/UFGS_M is about 21,000 characters.
+export const MAX_LINT_TEXT_CHARS = 50000;
+
+// compromise's tagging cost grows faster than linearly with sentence length
+// (one 56,000-char sentence of a repeated modal verb takes seconds), so text
+// with a run longer than this between sentence breaks is not given to it.
+// The longest such run in a non-note block across reference/UFGS_M is about
+// 2,500 characters.
+export const MAX_NLP_SENTENCE_CHARS = 5000;
+
+/** True if `text` has a run of more than MAX_NLP_SENTENCE_CHARS with no `.`, `!`, `?` or newline. */
+export function exceedsNlpSentenceLimit(text) {
+  let run = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 0x2E || c === 0x21 || c === 0x3F || c === 0x0A) run = 0;
+    else if (++run > MAX_NLP_SENTENCE_CHARS) return true;
+  }
+  return false;
+}
+
 /**
  * Lazy-load compromise.js. Returns the cached module on subsequent calls.
  */
@@ -84,6 +107,7 @@ function isInBrackets(index, length, bracketRanges) {
  */
 export function detectNlpIssues(plainText, blockId, isNoteBlock = false) {
   if (!nlp || !plainText || isNoteBlock) return [];
+  if (plainText.length > MAX_LINT_TEXT_CHARS) return [];
 
   const violations = [];
   const bracketRanges = findBracketRanges(plainText);
@@ -97,6 +121,7 @@ export function detectNlpIssues(plainText, blockId, isNoteBlock = false) {
   // tokens (issue #135). Substitution is 1:1 char, preserving offsets.
   try {
     const maskedForNlp = maskAbbreviationPeriods(plainText);
+    if (exceedsNlpSentenceLimit(maskedForNlp)) throw new Error('sentence too long for NLP');
     const doc = nlp(maskedForNlp);
 
     // Match: (is|are|was|were|be|been|being) + #PastTense

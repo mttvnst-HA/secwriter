@@ -19,6 +19,27 @@ const Y = require('yjs');
 const { Database } = require('@hocuspocus/extension-database');
 const { splitCompositeDocName } = require('./storage-shared.cjs');
 
+// Store back-off. serializeRoom runs synchronously on the event loop every
+// room shares, and Hocuspocus re-arms a store after every accepted update, so
+// a room whose store is expensive (or always fails) could keep the loop busy
+// by sending a tiny update right after each store. After each store the room
+// waits STORE_COOLDOWN_FACTOR times that store's CPU time before its next one
+// starts (so one room gets at most about 1 / (1 + factor) of the loop), and a
+// failing store multiplies that wait by 2 per consecutive failure (up to
+// 2^STORE_FAILURE_BACKOFF_STEPS). The wait is capped so a durable write is
+// never put off for long; drain() cuts it short and a deleted room skips it.
+//
+// Rooms are not the only unit: anyone who can open many rooms could run one
+// expensive store per room. So the serialize step also runs one at a time
+// process-wide, and after each one every room's next serialize waits
+// GLOBAL_STORE_GAP_FACTOR times its CPU time, which keeps all stores together
+// to about half of the event loop.
+const STORE_COOLDOWN_FACTOR = 3;
+const STORE_FAILURE_BACKOFF_STEPS = 5;
+const MAX_STORE_COOLDOWN_MS = 10000;
+const GLOBAL_STORE_GAP_FACTOR = 1;
+const MAX_GLOBAL_STORE_GAP_MS = 2000;
+
 class SecWriterDatabase extends Database {
   constructor({ storage, roomHealth, maxDocBytes, log }) {
     super({
@@ -41,6 +62,74 @@ class SecWriterDatabase extends Database {
     // permanently-deleted, never-recreated room's entry would live for the
     // life of the (long-running, single-instance) process.
     this._deleted = new Map();
+    // Composite docName -> earliest Date.now() its next store may start, and
+    // the wake-up for a store currently waiting on that cooldown.
+    this._cooldownUntil = new Map();
+    this._cooldownWake = new Map();
+    this._wakers = new Set(); // every sleeping wait, for drain()
+    this._draining = false;
+    // Process-wide serialize gate: a promise chain, and the earliest
+    // Date.now() the next serialize may start.
+    this._globalGate = Promise.resolve();
+    this._globalUntil = 0;
+  }
+
+  // Sleep up to `ms` (no-op while draining). drain() wakes every sleeper;
+  // `key` also lets markDeleted() wake a room's cooldown.
+  _sleep(ms, key) {
+    if (!(ms > 0) || this._draining) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this._wakers.delete(done);
+        if (key !== undefined && this._cooldownWake.get(key) === done) this._cooldownWake.delete(key);
+        resolve();
+      };
+      // Kept referenced: an unref'd timer would let the process exit with
+      // this store unfinished. drain() wakes it at shutdown.
+      const timer = setTimeout(done, ms);
+      this._wakers.add(done);
+      if (key !== undefined) this._cooldownWake.set(key, done);
+    });
+  }
+
+  // Wait out the room's cooldown, unless draining, deleted or woken early.
+  async _waitCooldown(documentName) {
+    const until = this._cooldownUntil.get(documentName);
+    if (until === undefined) return;
+    if (until <= Date.now()) {
+      this._cooldownUntil.delete(documentName);
+      return;
+    }
+    if (this._deleted.has(documentName)) return;
+    await this._sleep(until - Date.now(), documentName);
+  }
+
+  _wakeCooldown(documentName) {
+    const wake = this._cooldownWake.get(documentName);
+    if (wake) wake();
+  }
+
+  // Take the process-wide serialize slot. Resolves to a release(cpuMs)
+  // function that must be called exactly once.
+  _acquireStoreSlot() {
+    const prev = this._globalGate;
+    let release;
+    const held = new Promise((r) => { release = r; });
+    this._globalGate = prev.then(() => held);
+    return prev
+      .then(() => this._sleep(this._globalUntil - Date.now()))
+      .then(() => (cpuMs) => {
+        this._globalUntil = Date.now() + Math.min(cpuMs * GLOBAL_STORE_GAP_FACTOR, MAX_GLOBAL_STORE_GAP_MS);
+        release();
+      });
+  }
+
+  _setCooldown(documentName, cpuMs, failures) {
+    const factor = STORE_COOLDOWN_FACTOR * 2 ** Math.min(failures, STORE_FAILURE_BACKOFF_STEPS);
+    const ms = Math.min(cpuMs * factor, MAX_STORE_COOLDOWN_MS);
+    if (ms > 0) this._cooldownUntil.set(documentName, Date.now() + ms);
+    else this._cooldownUntil.delete(documentName);
   }
 
   _getHealth(docName) {
@@ -101,15 +190,42 @@ class SecWriterDatabase extends Database {
     // _doStore never throws (it counts its own failures and returns false), so
     // the .catch is a backstop against an unexpected throw ABOVE its try — it
     // also keeps the per-key chain alive so the next queued store still runs.
-    const next = prev.then(() => this._doStore(documentName, document)).catch(() => false);
+    // Re-check both guards after the cooldown: the room may have been deleted
+    // or its doc replaced while this store waited.
+    const stale = () => this._deleted.has(documentName)
+      || Boolean(instance && instance.documents && instance.documents.get(documentName) !== document);
+    const next = prev
+      .then(() => this._waitCooldown(documentName))
+      .then(() => (stale() ? false : this._doStore(documentName, document, stale)))
+      .catch(() => false);
     this._storeChains.set(documentName, next);
     const ok = await next;
     if (this._storeChains.get(documentName) === next) this._storeChains.delete(documentName);
     return ok;
   }
 
-  async _doStore(documentName, document) {
+  async _doStore(documentName, document, stale = () => false) {
     const health = this._getHealth(documentName);
+    // Loaded before the timer so the one-time module load is not charged.
+    const serializeRoom = await this._getSerializeRoom();
+    const releaseSlot = await this._acquireStoreSlot();
+    if (stale()) {
+      releaseSlot(0);
+      return false;
+    }
+    // CPU time of this store (encode + serialize, not the storage write),
+    // which sets the room's cooldown and the global gap.
+    let cpuMs = 0;
+    let started = performance.now();
+    let released = false;
+    const stopClock = () => {
+      if (started !== null) cpuMs += performance.now() - started;
+      started = null;
+      if (!released) {
+        released = true;
+        releaseSlot(cpuMs);
+      }
+    };
     try {
       const snapshot = Y.encodeStateAsUpdate(document);
       if (snapshot.byteLength > this.maxDocBytes) {
@@ -118,15 +234,18 @@ class SecWriterDatabase extends Database {
         // the room shows on /health instead of silently not persisting.
         throw new Error(`document exceeds ${this.maxDocBytes} byte cap`);
       }
-      const serializeRoom = await this._getSerializeRoom();
       const artifacts = await serializeRoom(document);
+      stopClock();
       const { tenant, roomId } = splitCompositeDocName(documentName);
       await this.storage.writeRoom(tenant, roomId, artifacts);
       health.persistFailures = 0;
       health.lastPersistSuccess = Date.now();
+      this._setCooldown(documentName, cpuMs, 0);
       return true;
     } catch (err) {
+      stopClock();
       health.persistFailures = (health.persistFailures || 0) + 1;
+      this._setCooldown(documentName, cpuMs, health.persistFailures);
       this.log.warn('persist.failed', { roomId: documentName, failures: health.persistFailures, err: err.message });
       if (health.persistFailures >= 3) this.log.error('persist.alert', { roomId: documentName, failures: health.persistFailures });
       return false;
@@ -144,6 +263,9 @@ class SecWriterDatabase extends Database {
    */
   markDeleted(documentName) {
     this._deleted.set(documentName, Date.now());
+    // A store waiting on its cooldown would only no-op now; let it finish so
+    // beginRoomDeletion does not wait for the cooldown.
+    this._wakeCooldown(documentName);
   }
 
   /**
@@ -179,6 +301,11 @@ class SecWriterDatabase extends Database {
     const cutoff = Date.now() - maxAgeMs;
     for (const [documentName, tombstonedAt] of this._deleted) {
       if (tombstonedAt < cutoff) this._deleted.delete(documentName);
+    }
+    // Expired store cooldowns (one entry per room name ever stored).
+    const now = Date.now();
+    for (const [documentName, until] of this._cooldownUntil) {
+      if (until <= now) this._cooldownUntil.delete(documentName);
     }
   }
 
@@ -220,6 +347,9 @@ class SecWriterDatabase extends Database {
     // edits) and each room re-flushes at most once → the map strictly drains.
     // The iteration cap is a backstop against a future invariant violation, not
     // the normal exit.
+    // Shutdown persists every room now: skip and cut short store cooldowns.
+    this._draining = true;
+    for (const wake of [...this._wakers]) wake();
     for (let i = 0; i < 1000; i++) {
       await new Promise((r) => setImmediate(r));
       if (this._storeChains.size === 0) break;

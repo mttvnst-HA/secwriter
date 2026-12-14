@@ -731,7 +731,16 @@ export default function SpecEditor() {
         for (const b of next) {
           if (typeof b.html !== 'string') continue;
           const before = prev.find(p => p.id === b.id);
-          if (before && before.html !== b.html) setBlockHtmlSilent(yStore, b.id, b.html);
+          if (before && before.html !== b.html) {
+            // A mechanical mirror of peer-written content: one block failing
+            // must not throw out of this updater and take down the editor.
+            try {
+              setBlockHtmlSilent(yStore, b.id, b.html);
+            } catch (err) {
+              // eslint-disable-next-line no-console
+              console.warn('comment reconcile mirror skipped', { blockId: b.id, err: err && err.message });
+            }
+          }
         }
       }
       return next;
