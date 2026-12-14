@@ -86,10 +86,13 @@ test('store carries sidecar CONTENT (comment + block text), not just presence', 
 
 test('fetch splits the canonical documentName and returns ydoc bytes (or null)', async () => {
   const storage = makeStorage();
-  storage.readRoom = async (t, r) => (t === 'tenantA' && r === 'room1') ? { ydocBytes: new Uint8Array([1, 2, 3]) } : null;
+  const src = new Y.Doc();
+  src.getMap('meta').set('k', 'v');
+  const stored = Y.encodeStateAsUpdate(src);
+  storage.readRoom = async (t, r) => (t === 'tenantA' && r === 'room1') ? { ydocBytes: stored } : null;
   const db = new SecWriterDatabase({ storage, roomHealth: new Map(), maxDocBytes: 8 * 1024 * 1024, log: { warn() {}, error() {} } });
   const bytes = await db.fetch({ documentName: 'tenantA/room1' });
-  assert.deepEqual([...bytes], [1, 2, 3]);
+  assert.deepEqual([...bytes], [...stored]);
   const none = await db.fetch({ documentName: 'tenantA/missing' });
   assert.equal(none, null);
 });

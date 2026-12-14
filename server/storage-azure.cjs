@@ -160,6 +160,33 @@ class AzureStorageBackend extends RoomStorageBase {
     await dst.upload(content, content.length, uploadOpts);
   }
 
+  /**
+   * One page of room ids (see RoomStorageBase.listRoomsPage). Lists the
+   * tenant one level deep (`<tenant>/<id>/` virtual directories, one per
+   * room) for at most `limit` entries per call; the cursor is Azure's
+   * continuation token. A directory may lack an active room.ydoc (orphan
+   * ACL, quarantined content); callers stat each id.
+   */
+  async listRoomsPage(tenant, { cursor = null, limit = 200 } = {}) {
+    await this._initPromise;
+    const t = sanitize(tenant);
+    const prefix = this._listPrefix(false, t);
+    const pages = this._container
+      .listBlobsByHierarchy('/', { prefix })
+      .byPage({ continuationToken: cursor == null ? undefined : cursor, maxPageSize: limit });
+    const { value: page, done } = await pages.next();
+    if (done || !page) return { ids: [], cursor: null };
+    const ids = [];
+    const prefixes = (page.segment && page.segment.blobPrefixes) || [];
+    for (const p of prefixes) {
+      const name = p && p.name;
+      if (typeof name !== 'string' || !name.startsWith(prefix) || !name.endsWith('/')) continue;
+      const id = name.slice(prefix.length, -1);
+      if (id && sanitize(id) === id) ids.push(id);
+    }
+    return { ids, cursor: page.continuationToken ? page.continuationToken : null };
+  }
+
   // ── Naming ──────────────────────────────────────────────────────────────
 
   _keyForArtifact(tenant, roomId, kind, opts = {}) {

@@ -12,6 +12,7 @@ import MarkSuggestions from "./components/MarkSuggestions.jsx";
 import TailoringProfile from "./components/TailoringProfile.jsx";
 import { computeNumbering, computeOliLabels } from "./lib/numbering.js";
 import { NO_EXFIL_PROPS } from "./lib/no-exfil.js";
+import { fetchRoomList } from "./lib/room-list.js";
 import { resolveTaiInHtml, cleanTaiClasses } from "./lib/tailor-profile.js";
 import RevisionControls from "./components/RevisionControls.jsx";
 import CrossRefPanel from "./components/CrossRefPanel.jsx";
@@ -1091,11 +1092,10 @@ export default function SpecEditor() {
     let cancelled = false;
     const checkCollab = async () => {
       try {
-        const res = await fetch(`${COLLAB_HTTP_URL}/rooms`, { signal: AbortSignal.timeout(3000), headers: authHeadersRef.current });
+        const res = await fetchRoomList(COLLAB_HTTP_URL, { timeoutMs: 3000, headers: authHeadersRef.current });
         if (!cancelled && res.ok) {
           setCollabReachable(true);
-          const data = await res.json();
-          setRoomList(data.rooms || []);
+          setRoomList(res.rooms);
         }
       } catch {
         if (!cancelled) setCollabReachable(false);
@@ -1926,9 +1926,8 @@ export default function SpecEditor() {
                 onClick={() => {
                   setShowRoomPanel(!showRoomPanel);
                   if (!showRoomPanel) {
-                    fetch(`${COLLAB_HTTP_URL}/rooms`, { headers: authHeaders })
-                      .then(r => r.json())
-                      .then(d => setRoomList(d.rooms || []))
+                    fetchRoomList(COLLAB_HTTP_URL, { headers: authHeaders })
+                      .then(d => { if (d.ok) setRoomList(d.rooms); })
                       .catch(() => {});
                   }
                 }}
@@ -2880,9 +2879,8 @@ export default function SpecEditor() {
                   body: JSON.stringify({ id: name }),
                 });
                 if (res.ok) {
-                  const listRes = await fetch(`${COLLAB_HTTP_URL}/rooms`, { headers: authHeaders });
-                  const data = await listRes.json();
-                  setRoomList(data.rooms || []);
+                  const data = await fetchRoomList(COLLAB_HTTP_URL, { headers: authHeaders });
+                  setRoomList(data.rooms);
                 }
               } catch { /* ignore */ }
             }}

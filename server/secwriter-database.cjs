@@ -18,6 +18,8 @@
 const Y = require('yjs');
 const { Database } = require('@hocuspocus/extension-database');
 const { splitCompositeDocName } = require('./storage-shared.cjs');
+const { assertSnapshotWithinLimits, countDoc, withinLimits, MAX_DOC_STRUCTS, MAX_DOC_TYPES } = require('./ydoc-limits.cjs');
+const { estimateHeapBytes } = require('./resident-budget.cjs');
 
 // Store back-off. serializeRoom runs synchronously on the event loop every
 // room shares, and Hocuspocus re-arms a store after every accepted update, so
@@ -41,7 +43,7 @@ const GLOBAL_STORE_GAP_FACTOR = 1;
 const MAX_GLOBAL_STORE_GAP_MS = 2000;
 
 class SecWriterDatabase extends Database {
-  constructor({ storage, roomHealth, maxDocBytes, log }) {
+  constructor({ storage, roomHealth, maxDocBytes, log, residentBudget = null, roomQuota = null }) {
     super({
       fetch: (data) => this.fetch(data),
       store: (data) => this.store(data),
@@ -50,6 +52,12 @@ class SecWriterDatabase extends Database {
     this.roomHealth = roomHealth;
     this.maxDocBytes = maxDocBytes;
     this.log = log;
+    // Process-wide heap budget for resident docs (resident-budget.cjs); a load
+    // that would pass it is refused before the snapshot is decoded.
+    this.residentBudget = residentBudget;
+    // Room quotas (room-quota.cjs): a room a WebSocket session creates
+    // without POST /rooms counts toward its tenant's quota.
+    this.roomQuota = roomQuota;
     this._serializeRoom = null;
     this._storeChains = new Map();
     // Resurrection tombstones (ADR-0017 "Live-session revocation" follow-up).
@@ -157,10 +165,57 @@ class SecWriterDatabase extends Database {
     this._deleted.delete(documentName);
     const { tenant, roomId } = splitCompositeDocName(documentName);
     const roomData = await this.storage.readRoom(tenant, roomId);
-    if (!roomData || !roomData.ydocBytes) return null;
-    return roomData.ydocBytes instanceof Uint8Array
+    if (!roomData || !roomData.ydocBytes) {
+      // A new room. Refuse to open it when the tenant is at its room quota,
+      // so nothing is held in memory for a room that could not be saved.
+      if (this.roomQuota) {
+        let fits = true;
+        try {
+          fits = await this.roomQuota.hasRoomFor(tenant, roomId);
+        } catch (err) {
+          this.log.warn('fetch.room-quota-unavailable', { roomId: documentName, err: err && err.message });
+        }
+        if (!fits) {
+          this.log.warn('fetch.room-quota-refused', { roomId: documentName });
+          throw new Error('room quota exceeded');
+        }
+      }
+      return null;
+    }
+    const bytes = roomData.ydocBytes instanceof Uint8Array
       ? roomData.ydocBytes
       : new Uint8Array(roomData.ydocBytes);
+    // Refuse to materialize a snapshot over the byte cap or the struct /
+    // type limits (heap cost, ydoc-limits.cjs), or one holding sub-documents.
+    // Throwing fails this load (the connection is closed) WITHOUT handing
+    // Hocuspocus an empty doc, which it would then store over the room.
+    if (bytes.byteLength > this.maxDocBytes) {
+      this.log.error('fetch.refused', { roomId: documentName, bytes: bytes.byteLength, cap: this.maxDocBytes });
+      throw new Error(`stored document exceeds ${this.maxDocBytes} byte cap`);
+    }
+    if (this.residentBudget) {
+      // Cheap bound first (cost >= 2 x bytes), so a full budget refuses
+      // without scanning the snapshot.
+      if (!this.residentBudget.fits(documentName, bytes.byteLength * 2)) {
+        this.log.warn('fetch.resident-budget-refused', { roomId: documentName, bytes: bytes.byteLength, used: this.residentBudget.used, cap: this.residentBudget.maxBytes });
+        throw new Error('resident document budget exceeded');
+      }
+    }
+    let counts;
+    try {
+      counts = assertSnapshotWithinLimits(bytes);
+    } catch (err) {
+      this.log.error('fetch.refused', { roomId: documentName, err: err.message });
+      throw err;
+    }
+    if (this.residentBudget) {
+      const cost = estimateHeapBytes({ bytes: bytes.byteLength, structs: counts.structs, types: counts.types });
+      if (!this.residentBudget.tryCharge(documentName, cost)) {
+        this.log.warn('fetch.resident-budget-refused', { roomId: documentName, cost, used: this.residentBudget.used, cap: this.residentBudget.maxBytes });
+        throw new Error('resident document budget exceeded');
+      }
+    }
+    return bytes;
   }
 
   // Resolves to true iff the room was durably written, false if the store was
@@ -196,12 +251,32 @@ class SecWriterDatabase extends Database {
       || Boolean(instance && instance.documents && instance.documents.get(documentName) !== document);
     const next = prev
       .then(() => this._waitCooldown(documentName))
-      .then(() => (stale() ? false : this._doStore(documentName, document, stale)))
+      .then(async () => {
+        if (stale()) return false;
+        if (!(await this._admitRoom(documentName))) return false;
+        return this._doStore(documentName, document, stale);
+      })
       .catch(() => false);
     this._storeChains.set(documentName, next);
     const ok = await next;
     if (this._storeChains.get(documentName) === next) this._storeChains.delete(documentName);
     return ok;
+  }
+
+  // Room quota for the first persist of a room no POST /rooms created
+  // (room-quota.cjs). A quota that cannot be evaluated (index build failed or
+  // timed out) admits the store rather than lose a session's edits.
+  async _admitRoom(documentName) {
+    if (!this.roomQuota) return true;
+    const { tenant, roomId } = splitCompositeDocName(documentName);
+    try {
+      if (await this.roomQuota.admitStore(tenant, roomId)) return true;
+    } catch (err) {
+      this.log.warn('store.room-quota-unavailable', { roomId: documentName, err: err && err.message });
+      return true;
+    }
+    this.log.warn('store.room-quota-refused', { roomId: documentName });
+    return false;
   }
 
   async _doStore(documentName, document, stale = () => false) {
@@ -233,6 +308,11 @@ class SecWriterDatabase extends Database {
         // Throw into the catch so the refusal counts in persistFailures and
         // the room shows on /health instead of silently not persisting.
         throw new Error(`document exceeds ${this.maxDocBytes} byte cap`);
+      }
+      const counts = countDoc(document);
+      if (!withinLimits(counts)) {
+        this.log.warn('flush.refused', { roomId: documentName, ...counts, maxStructs: MAX_DOC_STRUCTS, maxTypes: MAX_DOC_TYPES });
+        throw new Error('document exceeds struct/type limits');
       }
       const { trimmed, ...artifacts } = await serializeRoom(document);
       stopClock();

@@ -14,8 +14,12 @@
 // against CJS Y.Docs. room-serializer uses the same CJS Yjs as the server.
 const { seedRoomFromBlocks } = require('./room-serializer.cjs');
 const { migrateRoom, exceedsMigrationLimits } = require('./migrate-pm-substrate.cjs');
+const { assertSnapshotWithinLimits, countDoc, withinLimits } = require('./ydoc-limits.cjs');
+const { estimateHeapBytes } = require('./resident-budget.cjs');
+const { createRoomQuota, listStoragePage, readListingAcl } = require('./room-quota.cjs');
 const { log } = require('./logger.cjs');
 const net = require('node:net');
+const crypto = require('node:crypto');
 const { clientAddress } = require('./rate-limiter.cjs');
 const { Parser: XmlTokenParser } = require('htmlparser2');
 const { sanitize, PUBLIC_TENANT, buildCompositeDocName } = require('./storage-shared.cjs');
@@ -69,6 +73,21 @@ const MAX_SEC_DOM_NODES = 200000;
 // shared type would be stringified (unbounded toDelta) by displayName and the
 // JSON response. The cap matches the 16 KB JSON body that sets sectionTitle.
 const MAX_LISTING_META_CHARS = 16 * 1024;
+// UTF-8 bytes of what seedRoomFromBlocks stores for `blocks`: html, the
+// JSON-serialized table / ref payloads and the scalar fields.
+function parsedBlocksBytes(blocks) {
+  let total = 0;
+  for (const b of blocks) {
+    if (typeof b.html === 'string') total += Buffer.byteLength(b.html, 'utf8');
+    if (b.table !== undefined) total += Buffer.byteLength(JSON.stringify(b.table), 'utf8');
+    if (b.ref !== undefined) total += Buffer.byteLength(JSON.stringify(b.ref), 'utf8');
+    total += 64; // id, type, part, depth, section, level, revision
+  }
+  return total;
+}
+
+const QUIET_LOG = { info() {}, warn() {}, error() {}, debug() {} };
+
 function listingMetaString(v) {
   return typeof v === 'string' && v.length > 0 && v.length <= MAX_LISTING_META_CHARS ? v : null;
 }
@@ -132,10 +151,96 @@ function assertSecParseLimits(xml) {
  *   alone — same behavior those harnesses relied on before the seam existed.
  * @param {number} deps.maxDocBytes
  */
-function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactionally, revokeLiveSessions, withAclLock, maxDocBytes, authProvider, allowedOrigin = DEFAULT_ALLOWED_ORIGIN, allowedHosts = '', getActiveUsers, rateLimiter, trustedProxies = null, roomHealth }) {
+function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactionally, revokeLiveSessions, withAclLock, maxDocBytes, residentBudget = null, roomQuota = null, authProvider, allowedOrigin = DEFAULT_ALLOWED_ORIGIN, allowedHosts = '', getActiveUsers, rateLimiter, trustedProxies = null, roomHealth }) {
   // Parse rate limit config once at handler creation, not per-request
   const HTTP_READ_RATE = Number(process.env.SIM_RATE_LIMIT_HTTP_READ_PER_MIN || 60);
   const HTTP_WRITE_RATE = Number(process.env.SIM_RATE_LIMIT_HTTP_WRITE_PER_MIN || 20);
+
+  // ── GET /rooms cost bounds ──────────────────────────────────────────
+  // One request lists one bounded page from storage (storage.listRoomsPage:
+  // at most LIST_PAGE_SIZE ids, a bounded number of backend keys) and does
+  // per-room work only for that page: the ACL (auth only, from the storage's
+  // listing ACL cache, so repeat listings do not re-read every ACL), a stat,
+  // and, only when the room is not resident and its .ydoc changed since it
+  // was last listed, the .ydoc alone (no .SEC / comments / lint). Extracted
+  // metadata is cached by (mtime, size), so repeated listings decode nothing.
+  // The backend's page cursor reaches the client only sealed, bound to its
+  // tenant and principal (LIST_CURSOR_TTL_MS). At most
+  // LIST_MAX_CONCURRENT_PER_TENANT listings run per tenant and
+  // LIST_MAX_CONCURRENT process-wide; more get 503.
+  const LIST_PAGE_SIZE = 200;
+  const LIST_MAX_CONCURRENT = 16;
+  const LIST_MAX_CONCURRENT_PER_TENANT = 2;
+  const LIST_META_CACHE_MAX = 10000;
+  const LIST_CURSOR_TTL_MS = 5 * 60 * 1000;
+  const listMetaCache = new Map(); // composite -> { lastModified, sizeBytes, meta }
+  const listInFlightByTenant = new Map();
+  let listInFlight = 0;
+  // Page cursors are sealed (AES-256-GCM, a key that never leaves this
+  // process): the client holds an opaque token it cannot read or forge, the
+  // server keeps no per-cursor state, and a token only opens for the same
+  // tenant and principal before it expires.
+  const LIST_CURSOR_KEY = crypto.randomBytes(32);
+  function listPrincipal(req) {
+    return (req.user && typeof req.user.id === 'string') ? req.user.id : '';
+  }
+  function sealListCursor(req, tenant, cursor) {
+    if (cursor == null) return null;
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', LIST_CURSOR_KEY, iv);
+    const plain = Buffer.from(JSON.stringify({ t: tenant, p: listPrincipal(req), c: cursor, e: Date.now() + LIST_CURSOR_TTL_MS }), 'utf-8');
+    const body = Buffer.concat([cipher.update(plain), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64url');
+  }
+  // The backend cursor inside a client token, or undefined when the token
+  // is malformed, forged, expired, or for another tenant or principal.
+  function openListCursor(req, tenant, token) {
+    try {
+      const raw = Buffer.from(String(token), 'base64url');
+      if (raw.length < 29 || raw.length > 8192) return undefined;
+      const decipher = crypto.createDecipheriv('aes-256-gcm', LIST_CURSOR_KEY, raw.subarray(0, 12));
+      decipher.setAuthTag(raw.subarray(12, 28));
+      const plain = Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]);
+      const v = JSON.parse(plain.toString('utf-8'));
+      if (!v || typeof v.c !== 'string' || v.t !== tenant || v.p !== listPrincipal(req)) return undefined;
+      if (!(Date.now() < v.e)) return undefined;
+      return v.c;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // ── Room quotas (POST /rooms) ── see room-quota.cjs. collab-server shares
+  // one quota object with SecWriterDatabase (rooms a WebSocket session
+  // creates count too); bare test harnesses get their own.
+  const quota = roomQuota || createRoomQuota({ storage, requiresAuth: !!authProvider?.requiresAuth, log });
+
+  function cacheListMeta(composite, value) {
+    listMetaCache.delete(composite);
+    listMetaCache.set(composite, value);
+    if (listMetaCache.size > LIST_META_CACHE_MAX) {
+      listMetaCache.delete(listMetaCache.keys().next().value); // oldest
+    }
+  }
+  // { sectionNumber, sectionTitle, locked } from a persisted .ydoc, or null.
+  // Never decodes a snapshot over the byte or struct/type limits.
+  function snapshotListingMeta(ydocBytes) {
+    if (!ydocBytes || ydocBytes.length > maxDocBytes) return null;
+    try { assertSnapshotWithinLimits(ydocBytes); } catch { return null; }
+    const Y = require('yjs');
+    const tempDoc = new Y.Doc();
+    try {
+      Y.applyUpdate(tempDoc, ydocBytes);
+      const yMeta = tempDoc.getMap('meta');
+      return {
+        sectionNumber: listingMetaString(yMeta.get('sectionNumber')),
+        sectionTitle: listingMetaString(yMeta.get('sectionTitle')),
+        locked: !!yMeta.get('locked'),
+      };
+    } finally {
+      tempDoc.destroy();
+    }
+  }
 
   // Route both DELETE branches through the one room-deletion seam. The seam
   // (collab-server's deleteRoomTransactionally) owns the tombstone -> delete ->
@@ -144,11 +249,13 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
   // the pre-seam behavior (storage.deleteRoom alone). A thrown deleteRoom
   // failure propagates to the route's outer catch -> 500 either way.
   async function performRoomDeletion(tenant, roomId) {
+    listMetaCache.delete(buildCompositeDocName(tenant, roomId));
     if (typeof deleteRoomTransactionally === 'function') {
       await deleteRoomTransactionally(tenant, roomId);
     } else {
       await storage.deleteRoom(tenant, roomId);
     }
+    quota.noteDeleted(tenant, roomId);
   }
 
   // #267: the share route serializes its ACL RMW through the shared mutex when
@@ -175,6 +282,11 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
       const Y = require('yjs');
       const tmp = new Y.Doc();
       try {
+        // A snapshot over the byte or struct/type limits is not decoded (a
+        // decode could cost about 100x its size in heap); it throws into the
+        // catch below like any other undecodable snapshot.
+        if (ydocBytes.length > maxDocBytes) throw new Error('over byte cap');
+        assertSnapshotWithinLimits(ydocBytes);
         Y.applyUpdate(tmp, ydocBytes);
         const m = tmp.getMap('meta');
         return { locked: !!m.get('locked'), lockedBy: listingMetaString(m.get('lockedBy')) };
@@ -459,7 +571,14 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
             res.end('File exceeds structural limits (too many line breaks or blocks)');
             return;
           }
-
+          // Bound what the parser PRODUCED, not just the request body: every
+          // block's html plus its serialized table / ref payloads and
+          // scalars, as stored. Checked before any Yjs work.
+          if (parsedBlocksBytes(blocks) > maxDocBytes) {
+            res.writeHead(413, { 'Content-Type': 'text/plain' });
+            res.end(`Parsed document exceeds ${maxDocBytes} byte limit`);
+            return;
+          }
           // Room must have a live Y.Doc (at least one client connected via WS).
           // Without an active doc, there's nowhere to apply the parsed blocks.
           const ydoc = boundDocs.get(composite);
@@ -474,6 +593,38 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           if (isLockBlocked(lock, lockActor(req, url))) {
             sendLocked(res, lock.lockedBy);
             return;
+          }
+
+          // Dry run on a private COPY of the live doc (so its existing
+          // structs and tombstones count too): seed + migrate exactly as
+          // below, then measure the encoded size and the struct/type counts.
+          // The live doc is touched (and the result broadcast) only if they
+          // fit. The copy is bounded: the live doc is held to the same limits.
+          {
+            const Y = require('yjs');
+            const scratch = new Y.Doc({ gc: true });
+            try {
+              Y.applyUpdate(scratch, Y.encodeStateAsUpdate(ydoc));
+              seedRoomFromBlocks(scratch, blocks);
+              migrateRoom(scratch, { log: QUIET_LOG });
+              const encodedBytes = Y.encodeStateAsUpdate(scratch).byteLength;
+              const counts = countDoc(scratch);
+              const tooBig = encodedBytes > maxDocBytes || !withinLimits(counts);
+              if (tooBig) {
+                res.writeHead(413, { 'Content-Type': 'text/plain' });
+                res.end(`Parsed document exceeds the room size limit (${maxDocBytes} bytes)`);
+                return;
+              }
+              // Process-wide resident-document budget (resident-budget.cjs).
+              const cost = estimateHeapBytes({ bytes: encodedBytes, structs: counts.structs, types: counts.types });
+              if (residentBudget && !residentBudget.tryCharge(composite, cost)) {
+                res.writeHead(503, { 'Content-Type': 'text/plain', 'Retry-After': '30' });
+                res.end('Server document memory budget exhausted — retry later');
+                return;
+              }
+            } finally {
+              scratch.destroy();
+            }
           }
 
           seedRoomFromBlocks(ydoc, blocks);
@@ -631,52 +782,78 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           const pre = checkPrincipal(authProvider, req.user);
           if (denied(res, pre)) return;
           const tenant = resolveTenant(req);
-          // Fast-path existence check. NOT the race guard — that's the
-          // atomic ACL claim below. This also catches a .ydoc with no ACL
-          // (legacy/quarantine-flushed rooms), which the claim alone would
-          // let a creator silently adopt.
-          const existing = await storage.readRoom(tenant, id);
-          const existingAcl = authProvider?.requiresAuth ? await storage.readAcl(tenant, id) : null;
-          if (existing || existingAcl) {
-            res.writeHead(409, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: `Room "${id}" already exists` }));
-            return;
-          }
-          // Create empty Y.Doc with optional displayName in yMeta
-          const Y = require('yjs');
-          const ydoc = new Y.Doc();
-          if (body.displayName) {
-            const yMeta = ydoc.getMap('meta');
-            ydoc.transact(() => {
-              yMeta.set('sectionTitle', String(body.displayName));
-            });
-          }
-          const ydocBytes = Buffer.from(Y.encodeStateAsUpdate(ydoc));
-          ydoc.destroy();
-
-          // Crash-order (ADR-0005 amendment): ACL sidecar FIRST, then .ydoc.
-          // A crash between the two leaves the room absent (no .ydoc → 404),
-          // never an ownerless/hijackable room.
-          //
-          // The ACL write is an ATOMIC claim (conditional put): two
-          // concurrent creates of the same id both pass the existence check
-          // above, but exactly one wins the claim — the loser 409s instead
-          // of overwriting the winner's ACL (silent ownership transfer).
-          // Under auth=none there is no ACL to claim; the residual race
-          // (last writeRoom wins) is benign — both writers produce an
-          // identical fresh empty doc in the shared _public namespace.
-          if (authProvider?.requiresAuth) {
-            // #239: new rooms use the graded `roles` shape (empty = owner-only
-            // until shared). roleOf() still read-compat's #211's `sharedWith`
-            // shape for rooms created before this change.
-            const claimed = await storage.writeAclIfAbsent(tenant, id, { ownerId: req.user.id, roles: {} });
-            if (!claimed) {
+          const created = await quota.serialize(tenant, async () => {
+            // Fast-path existence check. NOT the race guard — that's the
+            // atomic ACL claim below. This also catches a .ydoc with no ACL
+            // (legacy/quarantine-flushed rooms), which the claim alone would
+            // let a creator silently adopt.
+            const existing = await storage.readRoom(tenant, id);
+            const existingAcl = authProvider?.requiresAuth ? await storage.readAcl(tenant, id) : null;
+            if (existing || existingAcl) {
               res.writeHead(409, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ error: `Room "${id}" already exists` }));
-              return;
+              return false;
             }
-          }
-          await storage.writeRoom(tenant, id, { ydocBytes, secBytes: null, commentsJson: null });
+            // Quotas (room-quota.cjs): checked and charged under the
+            // per-tenant admission lock.
+            let index;
+            try {
+              index = await quota.indexFor(tenant);
+            } catch (err) {
+              log.warn('room-quota.index-unavailable', { err: err && err.message });
+              res.writeHead(503, { 'Content-Type': 'text/plain', 'Retry-After': '5' });
+              res.end('Room limits are being computed — retry shortly');
+              return false;
+            }
+            const refused = quota.refusal(index, id, authProvider?.requiresAuth ? req.user.id : null);
+            if (refused) {
+              res.writeHead(429, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({
+                error: refused === 'owner'
+                  ? `You have reached your limit of ${quota.maxPerOwner} rooms`
+                  : `This workspace has reached its limit of ${quota.maxPerTenant} rooms`,
+              }));
+              return false;
+            }
+            // Create empty Y.Doc with optional displayName in yMeta
+            const Y = require('yjs');
+            const ydoc = new Y.Doc();
+            if (body.displayName) {
+              const yMeta = ydoc.getMap('meta');
+              ydoc.transact(() => {
+                yMeta.set('sectionTitle', String(body.displayName));
+              });
+            }
+            const ydocBytes = Buffer.from(Y.encodeStateAsUpdate(ydoc));
+            ydoc.destroy();
+
+            // Crash-order (ADR-0005 amendment): ACL sidecar FIRST, then .ydoc.
+            // A crash between the two leaves the room absent (no .ydoc → 404),
+            // never an ownerless/hijackable room.
+            //
+            // The ACL write is an ATOMIC claim (conditional put): two
+            // concurrent creates of the same id both pass the existence check
+            // above, but exactly one wins the claim — the loser 409s instead
+            // of overwriting the winner's ACL (silent ownership transfer).
+            // Under auth=none there is no ACL to claim; the residual race
+            // (last writeRoom wins) is benign — both writers produce an
+            // identical fresh empty doc in the shared _public namespace.
+            if (authProvider?.requiresAuth) {
+              // #239: new rooms use the graded `roles` shape (empty = owner-only
+              // until shared). roleOf() still read-compat's #211's `sharedWith`
+              // shape for rooms created before this change.
+              const claimed = await storage.writeAclIfAbsent(tenant, id, { ownerId: req.user.id, roles: {} });
+              if (!claimed) {
+                res.writeHead(409, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: `Room "${id}" already exists` }));
+                return;
+              }
+            }
+            await storage.writeRoom(tenant, id, { ydocBytes, secBytes: null, commentsJson: null });
+            quota.noteCreated(tenant, id, authProvider?.requiresAuth ? req.user.id : null);
+            return true;
+          });
+          if (!created) return;
           res.writeHead(201, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ id, ok: true }));
         } catch (err) {
@@ -911,7 +1088,16 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
             sendLocked(res, lock.lockedBy);
             return;
           }
-          // Load persisted Y.Doc and update yMeta fields
+          // Load persisted Y.Doc and update yMeta fields. A snapshot over the
+          // byte or struct/type limits is never decoded here.
+          try {
+            if (existing.ydocBytes.length > maxDocBytes) throw new Error('over byte cap');
+            assertSnapshotWithinLimits(existing.ydocBytes);
+          } catch {
+            res.writeHead(413, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Room exceeds document limits' }));
+            return;
+          }
           const Y = require('yjs');
           const ydoc = new Y.Doc();
           Y.applyUpdate(ydoc, existing.ydocBytes);
@@ -925,6 +1111,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           const ydocBytes = Buffer.from(Y.encodeStateAsUpdate(ydoc));
           ydoc.destroy();
 
+          listMetaCache.delete(composite);
           await storage.writeRoom(tenant, roomId, {
             ydocBytes,
             secBytes: existing.secBytes,
@@ -954,17 +1141,40 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
       return;
     }
 
-    // GET /rooms — list all rooms with metadata
+    // GET /rooms — list rooms with metadata, one bounded page per request.
+    // ?cursor=<nextCursor of the previous page>; the response carries
+    // nextCursor (null on the last page). A cursor expires after
+    // LIST_CURSOR_TTL_MS (400 when invalid); the client restarts from the
+    // first page. See the LIST_* bounds above.
     if (url.pathname === '/rooms' && req.method === 'GET') {
+      const pre = checkPrincipal(authProvider, req.user);
+      if (denied(res, pre)) return;
+      const tenant = resolveTenant(req);
+      const tenantInFlight = listInFlightByTenant.get(tenant) || 0;
+      if (listInFlight >= LIST_MAX_CONCURRENT || tenantInFlight >= LIST_MAX_CONCURRENT_PER_TENANT) {
+        res.writeHead(503, { 'Content-Type': 'text/plain', 'Retry-After': '1' });
+        res.end('Too many concurrent room listings — retry shortly');
+        return;
+      }
+      listInFlight++;
+      listInFlightByTenant.set(tenant, tenantInFlight + 1);
       try {
-        const pre = checkPrincipal(authProvider, req.user);
-        if (denied(res, pre)) return;
-        const tenant = resolveTenant(req);
-        const roomIds = await storage.listRooms(tenant);
-        const Y = require('yjs');
+        const token = url.searchParams.get('cursor');
+        let backendCursor = null;
+        if (token) {
+          backendCursor = openListCursor(req, tenant, token);
+          if (backendCursor === undefined) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Invalid or expired cursor' }));
+            return;
+          }
+        }
+        const page = await listStoragePage(storage, tenant, backendCursor, LIST_PAGE_SIZE);
+        const pageIds = page.ids.slice(0, LIST_PAGE_SIZE);
         const rooms = [];
+        const clientGone = () => req.destroyed || res.destroyed;
 
-        for (const id of roomIds) {
+        for (const id of pageIds) {
           // Yield to the event loop every iteration. Y.applyUpdate below is
           // CPU-bound and synchronous, and the surrounding storage awaits may
           // resolve from OS file cache without releasing the loop. Without
@@ -972,6 +1182,8 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           // N * decode_ms — enough to starve WS handshakes and HTTP handlers
           // for other clients. See issue #100.
           await new Promise(resolve => setImmediate(resolve));
+          // Stop working for a client that has gone away.
+          if (clientGone()) return;
 
           // Private-by-default: the tenant listing alone would expose every
           // same-tenant room's title, lock state, and active-user roster to
@@ -984,7 +1196,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           let callerRole = 'editor';
           let callerViaPending = false;
           if (authProvider?.requiresAuth) {
-            const acl = await storage.readAcl(tenant, id);
+            const acl = await readListingAcl(storage, tenant, id);
             // #267: resolveRole (not aclAllowsRead/roleOf) so a caller's OWN
             // pending-by-email invites list too — badged viaPending. Zero extra
             // I/O (the ACL is already loaded for the member filter). Genuine
@@ -998,8 +1210,23 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           const composite = buildCompositeDocName(tenant, id);
           const entry = { id, displayName: id, sectionNumber: null, sectionTitle: null, lastModified: null, activeUsers: [], locked: false, sizeBytes: 0, role: callerRole, viaPending: callerViaPending };
 
+          // Filesystem stats (also the metadata cache key).
+          let stat = null;
+          let missing = false;
+          try {
+            stat = await storage.statRoom(tenant, id);
+            missing = stat == null;
+            if (stat) {
+              entry.lastModified = stat.lastModified;
+              entry.sizeBytes = stat.sizeBytes;
+            }
+          } catch { /* ignore */ }
+
           // Try live doc first (has awareness for active users)
           const liveDoc = boundDocs.get(composite);
+          // A listed id with no active .ydoc and no live doc is not a room
+          // (deleted meanwhile, or an orphan a paged listing may return).
+          if (missing && !liveDoc) continue;
           if (liveDoc) {
             try {
               const yMeta = liveDoc.getMap('meta');
@@ -1011,22 +1238,31 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
               entry.activeUsers = getActiveUsers(composite);
             }
           } else {
-            // Fall back to reading persisted .ydoc to extract yMeta
-            try {
-              const data = await storage.readRoom(tenant, id);
-              if (data && data.ydocBytes) {
-                const tempDoc = new Y.Doc();
-                try {
-                  Y.applyUpdate(tempDoc, data.ydocBytes);
-                  const yMeta = tempDoc.getMap('meta');
-                  entry.sectionNumber = listingMetaString(yMeta.get('sectionNumber'));
-                  entry.sectionTitle = listingMetaString(yMeta.get('sectionTitle'));
-                  entry.locked = !!yMeta.get('locked');
-                } finally {
-                  tempDoc.destroy();
-                }
+            // Persisted .ydoc: decoded only when it changed since it was last
+            // listed (cache keyed by mtime + size).
+            const lm = stat ? stat.lastModified : null;
+            const mtimeKey = lm != null ? String(lm instanceof Date ? lm.getTime() : lm) : null;
+            const cached = listMetaCache.get(composite);
+            let meta = null;
+            if (cached && mtimeKey !== null && cached.lastModified === mtimeKey && cached.sizeBytes === stat.sizeBytes) {
+              meta = cached.meta;
+            } else {
+              try {
+                const ydocBytes = typeof storage.readYdoc === 'function'
+                  ? await storage.readYdoc(tenant, id)
+                  : ((await storage.readRoom(tenant, id)) || {}).ydocBytes;
+                if (clientGone()) return;
+                meta = snapshotListingMeta(ydocBytes);
+              } catch { meta = null; /* metadata is best-effort */ }
+              if (mtimeKey !== null) {
+                cacheListMeta(composite, { lastModified: mtimeKey, sizeBytes: stat.sizeBytes, meta });
               }
-            } catch { /* ignore — metadata is best-effort */ }
+            }
+            if (meta) {
+              entry.sectionNumber = meta.sectionNumber;
+              entry.sectionTitle = meta.sectionTitle;
+              entry.locked = meta.locked;
+            }
           }
 
           // Build displayName from metadata
@@ -1036,23 +1272,19 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
             entry.displayName = entry.sectionNumber;
           }
 
-          // Get filesystem stats
-          try {
-            const stat = await storage.statRoom(tenant, id);
-            if (stat) {
-              entry.lastModified = stat.lastModified;
-              entry.sizeBytes = stat.sizeBytes;
-            }
-          } catch { /* ignore */ }
-
           rooms.push(entry);
         }
 
+        const nextCursor = sealListCursor(req, tenant, page.cursor);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ rooms }));
+        res.end(JSON.stringify({ rooms, nextCursor }));
       } catch (err) {
         res.writeHead(500, { 'Content-Type': 'text/plain' });
         res.end(`List rooms failed: ${err.message}`);
+      } finally {
+        listInFlight--;
+        const n = listInFlightByTenant.get(tenant) - 1;
+        if (n > 0) listInFlightByTenant.set(tenant, n); else listInFlightByTenant.delete(tenant);
       }
       return;
     }
