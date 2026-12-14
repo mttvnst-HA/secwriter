@@ -35,6 +35,18 @@ const PUBLIC_TENANT = '_public';
 // sweep parsers. checkPrincipal reserves it alongside PUBLIC_TENANT.
 const ARCHIVE_NAMESPACE = 'archive';
 
+// Byte budget for the comments sidecar. The store omits the sidecar past it
+// (room-serializer.cjs), and readRoom refuses a stored one past it.
+const MAX_COMMENTS_JSON_BYTES = 16 * 1024 * 1024;
+
+// Largest sidecar readRoom will load, per kind. The .SEC is bounded by the
+// 32 Mi-char store render budget; lint by the 8 MiB doc it is derived from.
+const MAX_SIDECAR_READ_BYTES = Object.freeze({
+  [ARTIFACT_KIND_SEC]: 64 * 1024 * 1024,
+  [ARTIFACT_KIND_COMMENTS]: MAX_COMMENTS_JSON_BYTES,
+  [ARTIFACT_KIND_LINT]: 64 * 1024 * 1024,
+});
+
 /**
  * The five artifacts persisted per room, in the order they must be written.
  *
@@ -120,6 +132,8 @@ module.exports = {
   ARTIFACT_KIND_LINT,
   ARTIFACT_KIND_ACL,
   ARTIFACT_CATALOG,
+  MAX_COMMENTS_JSON_BYTES,
+  MAX_SIDECAR_READ_BYTES,
   planArtifactWrites,
   buildCompositeDocName,
   splitCompositeDocName,

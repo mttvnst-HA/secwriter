@@ -8,6 +8,8 @@
  *      skips the parser.
  *   4. SecWriterDatabase spaces a room's stores by their cost and backs off
  *      after failures; drain() cuts the wait short.
+ *   5. The comments sidecar skips empty entries and is bounded in items and
+ *      bytes; over a bound the store writes a stub and logs it.
  *
  * Uses Node's built-in test runner.
  * Run: node --test server/__tests__/store-dos-limits.test.mjs
@@ -229,5 +231,67 @@ describe('collab server cost bounds', () => {
     assert.equal(await inFlight, false);
     assert.equal(await queued, false);
     assert.ok(Date.now() - t0 < 100, `deleted room's stores took ${Date.now() - t0} ms`);
+  });
+
+  it('bounds the comments sidecar: skips empty entries, caps items and bytes', async () => {
+    // A comment whose entries are `fill(i)` for i in [0, n).
+    const commentsDoc = (n, fill, setup) => {
+      const ydoc = new YC.Doc();
+      ydoc.transact(() => {
+        const c = new YC.Map();
+        ydoc.getMap('comments').set('c1', c);
+        c.set('blockId', 'b1');
+        const entries = new YC.Array();
+        c.set('entries', entries);
+        const real = new YC.Map();
+        entries.push([real]);
+        real.set('id', 'e1');
+        real.set('text', 'kept');
+        const batch = [];
+        for (let i = 0; i < n; i++) batch.push(fill(i));
+        entries.push(batch);
+        setup?.(batch);
+      });
+      return ydoc;
+    };
+
+    // Empty nested types are not materialized and do not count.
+    const empty = await serializeRoom(commentsDoc(30000, () => new YC.Map()));
+    const parsed = JSON.parse(empty.commentsJson);
+    assert.deepEqual(parsed.comments[0].entries.map((e) => e.text), ['kept']);
+    assert.equal(empty.commentsOmitted, undefined);
+    // Output matches a plain JSON.stringify of the same comments.
+    assert.equal(empty.commentsJson, JSON.stringify(parsed));
+
+    // Past the item cap: a stub, reported, the .ydoc still produced.
+    const many = await serializeRoom(commentsDoc(20000, () => new YC.Map(), (batch) => {
+      for (const m of batch) m.set('ts', 1);
+    }));
+    assert.deepEqual(JSON.parse(many.commentsJson), { version: 1, comments: [], omitted: true });
+    assert.equal(many.commentsOmitted, true);
+    assert.ok(many.ydocBytes.byteLength > 0);
+
+    // Past the byte budget (control chars escape to 6 bytes each): a stub.
+    const ctl = '\u0001'.repeat(60000);
+    const big = await serializeRoom(commentsDoc(50, () => new YC.Map(), (batch) => {
+      for (const m of batch) m.set('text', ctl);
+    }));
+    assert.equal(big.commentsOmitted, true);
+    assert.ok(big.commentsJson.length < 100);
+
+    // The store writes the .ydoc and logs the omission.
+    const written = [];
+    const warned = [];
+    const db = new SecWriterDatabase({
+      storage: { writeRoom: async (t, r, a) => { written.push(a); } },
+      roomHealth: new Map(),
+      maxDocBytes: 8 * 1024 * 1024,
+      log: { warn: (event) => warned.push(event), error() {} },
+    });
+    const doc = commentsDoc(20000, () => new YC.Map(), (batch) => { for (const m of batch) m.set('ts', 1); });
+    assert.equal(await db.store({ documentName: 'tenantA/c', document: doc }), true);
+    assert.equal(written.length, 1);
+    assert.ok(written[0].ydocBytes.byteLength > 0);
+    assert.deepEqual(warned, ['comments.omitted']);
   });
 });

@@ -156,7 +156,7 @@ class SecWriterDatabase extends Database {
     // name comes alive. (Delete-resurrection follow-up, ADR-0017.)
     this._deleted.delete(documentName);
     const { tenant, roomId } = splitCompositeDocName(documentName);
-    const roomData = await this.storage.readRoom(tenant, roomId);
+    const roomData = await this.storage.readRoom(tenant, roomId, { sidecars: [] });
     if (!roomData || !roomData.ydocBytes) return null;
     return roomData.ydocBytes instanceof Uint8Array
       ? roomData.ydocBytes
@@ -236,6 +236,7 @@ class SecWriterDatabase extends Database {
       }
       const artifacts = await serializeRoom(document);
       stopClock();
+      if (artifacts.commentsOmitted) this.log.warn('comments.omitted', { roomId: documentName });
       const { tenant, roomId } = splitCompositeDocName(documentName);
       await this.storage.writeRoom(tenant, roomId, artifacts);
       health.persistFailures = 0;

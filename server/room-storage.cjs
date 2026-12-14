@@ -54,6 +54,7 @@ const {
   ARTIFACT_KIND_COMMENTS,
   ARTIFACT_KIND_LINT,
   ARTIFACT_KIND_ACL,
+  MAX_SIDECAR_READ_BYTES,
   sanitize,
   planArtifactWrites,
 } = require('./storage-shared.cjs');
@@ -70,21 +71,38 @@ class RoomStorageBase {
     }
   }
 
-  async readRoom(tenant, roomId) {
+  /**
+   * `sidecars` names the optional artifacts to load (default: all three);
+   * the others come back null. Callers that need only the `.ydoc` pass [].
+   * A sidecar over MAX_SIDECAR_READ_BYTES is refused (throws), not loaded.
+   */
+  async readRoom(tenant, roomId, { sidecars = [ARTIFACT_KIND_SEC, ARTIFACT_KIND_COMMENTS, ARTIFACT_KIND_LINT] } = {}) {
     const ydocKey = this._keyForArtifact(tenant, roomId, ARTIFACT_KIND_YDOC);
     const ydocBytes = await this._getBytes(ydocKey);
     if (ydocBytes == null) return null;
 
-    const secBytes = await this._getBytes(this._keyForArtifact(tenant, roomId, ARTIFACT_KIND_SEC));
+    const read = (kind) => (sidecars.includes(kind) ? this._readSidecar(tenant, roomId, kind) : null);
+    const secBytes = await read(ARTIFACT_KIND_SEC);
 
-    const commentsBuf = await this._getBytes(this._keyForArtifact(tenant, roomId, ARTIFACT_KIND_COMMENTS));
+    const commentsBuf = await read(ARTIFACT_KIND_COMMENTS);
     const commentsJson = commentsBuf == null ? null : commentsBuf.toString('utf-8');
 
-    const lintKey = this._keyForArtifact(tenant, roomId, ARTIFACT_KIND_LINT);
-    const lintBuf = lintKey == null ? null : await this._getBytes(lintKey);
+    const lintBuf = await read(ARTIFACT_KIND_LINT);
     const lintJson = lintBuf == null ? null : lintBuf.toString('utf-8');
 
     return { ydocBytes, secBytes, commentsJson, lintJson };
+  }
+
+  async _readSidecar(tenant, roomId, kind) {
+    const key = this._keyForArtifact(tenant, roomId, kind);
+    if (key == null) return null;
+    const max = MAX_SIDECAR_READ_BYTES[kind];
+    const tooLarge = () => new Error(`${kind} artifact exceeds ${max} bytes`);
+    const stat = await this._statKey(key);
+    if (stat && stat.sizeBytes > max) throw tooLarge();
+    const bytes = await this._getBytes(key);
+    if (bytes != null && bytes.length > max) throw tooLarge();
+    return bytes;
   }
 
   /** Cheap single-artifact ACL read — used by authorize() before any doc load. */

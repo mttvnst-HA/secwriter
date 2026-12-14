@@ -478,18 +478,28 @@ export function publishTcToDoc(ydoc, yTc, { enabled }) {
   }, 'local-tc');
 }
 
+const ENTRY_KEYS = ['id', 'type', 'authorId', 'authorName', 'authorColor', 'text', 'ts'];
+
 /**
  * Snapshot yComments as a plain object keyed by comment ID. Each comment
  * is a plain object with scalar fields + `entries: Array<plainEntry>`.
  *
  * The shape matches the React `comments` Map value used elsewhere in the
  * app, so callers can do `new Map(Object.entries(readComments(yComments)))`.
+ *
+ * An entry that carries none of ENTRY_KEYS is skipped rather than filled
+ * with defaults: an empty nested type costs a few bytes of Yjs update but
+ * would become a ~90-char object. `maxItems` (comments + entries) lets the
+ * server stop materializing peer-sized structure; past it the result is null.
  */
-export function readComments(yComments) {
+export function readComments(yComments, { maxItems = Infinity } = {}) {
   const out = {};
   if (!yComments || typeof yComments.forEach !== 'function') return out;
+  let items = 0;
   yComments.forEach((cMap, id) => {
-    if (!cMap || typeof cMap.get !== 'function') return;
+    if (items > maxItems) return;
+    if (!cMap || typeof cMap.get !== 'function' || !isBoundedString(id)) return;
+    if (++items > maxItems) return;
     const entry = {
       id,
       blockId: boundedString(cMap.get('blockId')),
@@ -504,7 +514,10 @@ export function readComments(yComments) {
     const entries = cMap.get('entries');
     if (entries && typeof entries.forEach === 'function') {
       entries.forEach((eMap) => {
+        if (items > maxItems) return;
         if (!eMap || typeof eMap.get !== 'function') return;
+        if (!ENTRY_KEYS.some((k) => eMap.get(k) !== undefined)) return;
+        if (++items > maxItems) return;
         entry.entries.push({
           id: boundedString(eMap.get('id')) || '',
           type: boundedString(eMap.get('type')) || 'reply',
@@ -518,7 +531,7 @@ export function readComments(yComments) {
     }
     out[id] = entry;
   });
-  return out;
+  return items > maxItems ? null : out;
 }
 
 /**

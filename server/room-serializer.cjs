@@ -11,6 +11,7 @@
 const Y = require('yjs');
 const { Parser: XmlTokenParser } = require('htmlparser2');
 const { SCHEMA_VERSION_KEY, MIGRATION_PARTIAL_KEY } = require('./migrate-pm-substrate.cjs');
+const { MAX_COMMENTS_JSON_BYTES } = require('./storage-shared.cjs');
 
 // Lazy-loaded ESM module references (cached after first import)
 let _serializeSEC = null;
@@ -155,6 +156,35 @@ function boundTableRefStrings(block) {
     for (const e of entries) { check(e?.rid); check(e?.rtl); }
   }
 }
+// Most comments + entries one store serializes. readComments builds an object
+// per item however few bytes the item costs in the doc, so this bounds the
+// objects built; MAX_COMMENTS_JSON_BYTES bounds the text. Past either, the
+// store writes OMITTED_COMMENTS_JSON instead (the .ydoc keeps every comment).
+const MAX_COMMENT_ITEMS = 20000;
+const OMITTED_COMMENTS_JSON = JSON.stringify({ version: 1, comments: [], omitted: true });
+
+// JSON.stringify({ version: 1, comments }) built one entry (and one comment's
+// own fields) at a time against MAX_COMMENTS_JSON_BYTES, so no string grows
+// past the budget by more than one entry. Null when over budget.
+function boundedCommentsJson(comments) {
+  let bytes = 32; // envelope
+  const fits = (s) => (bytes += Buffer.byteLength(s) + 1) <= MAX_COMMENTS_JSON_BYTES;
+  const parts = [];
+  for (const c of comments) {
+    const entries = [];
+    for (const e of c.entries) {
+      const s = JSON.stringify(e);
+      if (!fits(s)) return null;
+      entries.push(s);
+    }
+    // `entries` is the last key readComments writes, so `head` ends in `[]}`.
+    const head = JSON.stringify({ ...c, entries: [] });
+    if (!fits(head)) return null;
+    parts.push(`${head.slice(0, -2)}${entries.join(',')}]}`);
+  }
+  return `{"version":1,"comments":[${parts.join(',')}]}`;
+}
+
 // _readLint was removed in #140 — lint sidecar v1 logic is now inlined in
 // serializeLintSidecar() to remain synchronous and avoid dual-package hazard.
 
@@ -183,7 +213,7 @@ async function loadModules() {
  * Serialize a room's Y.Doc into all persistence artifacts.
  *
  * @param {import('yjs').Doc} ydoc
- * @returns {Promise<{ ydocBytes: Uint8Array, secBytes: Uint8Array, commentsJson: string, lintJson: string|null }>}
+ * @returns {Promise<{ ydocBytes: Uint8Array, secBytes: Uint8Array, commentsJson: string, lintJson: string|null, commentsOmitted?: true }>}
  */
 async function serializeRoom(ydoc) {
   await loadModules();
@@ -235,10 +265,11 @@ function serializeCopy(ydoc, ydocBytes) {
   const secXml = _withSgmlParseGuard(createSgmlParseGuard(), () => _serializeSEC(blocks, meta));
   const secBytes = _encodeWindows1252(secXml);
 
-  // 3. Comments sidecar
-  const commentsObj = _readComments(yComments);
-  const commentsArray = Object.values(commentsObj);
-  const commentsJson = JSON.stringify({ version: 1, comments: commentsArray });
+  // 3. Comments sidecar (bounded; over the bounds a stub, see MAX_COMMENT_ITEMS)
+  const commentsObj = _readComments(yComments, { maxItems: MAX_COMMENT_ITEMS });
+  let commentsJson = commentsObj && boundedCommentsJson(Object.values(commentsObj));
+  const commentsOmitted = commentsJson == null;
+  if (commentsOmitted) commentsJson = OMITTED_COMMENTS_JSON;
 
   // 4. Lint sidecar (#150, #140). yLint stores entries keyed by block-html
   // fingerprint. yLintIgnored + yLintMutedNlp carry persistent ignore state
@@ -252,7 +283,9 @@ function serializeCopy(ydoc, ydocBytes) {
                   (lintPayload.mutedNlpRules && lintPayload.mutedNlpRules.length > 0);
   const lintJson = hasLint ? JSON.stringify(lintPayload) : null;
 
-  return { ydocBytes, secBytes, commentsJson, lintJson };
+  const out = { ydocBytes, secBytes, commentsJson, lintJson };
+  if (commentsOmitted) out.commentsOmitted = true;
+  return out;
 }
 
 // ── Lint sidecar serializer ───────────────────────────────────────────────

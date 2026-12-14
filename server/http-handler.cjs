@@ -520,7 +520,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
         const tenant = resolveTenant(req);
         const dec = await authorize({ authProvider, storage, user: req.user, roomId, action: ACTION.READ });
         if (denied(res, dec)) return;
-        const data = await storage.readRoom(tenant, roomId);
+        const data = await storage.readRoom(tenant, roomId, { sidecars: [artifact] });
         if (!data) {
           res.writeHead(404, { 'Content-Type': 'text/plain' });
           res.end(`Room "${roomId}" not found`);
@@ -635,7 +635,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           // atomic ACL claim below. This also catches a .ydoc with no ACL
           // (legacy/quarantine-flushed rooms), which the claim alone would
           // let a creator silently adopt.
-          const existing = await storage.readRoom(tenant, id);
+          const existing = await storage.readRoom(tenant, id, { sidecars: [] });
           const existingAcl = authProvider?.requiresAuth ? await storage.readAcl(tenant, id) : null;
           if (existing || existingAcl) {
             res.writeHead(409, { 'Content-Type': 'application/json' });
@@ -696,7 +696,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
         const dec = await authorize({ authProvider, storage, user: req.user, roomId, action: ACTION.DELETE });
         if (denied(res, dec)) return;
         const composite = buildCompositeDocName(tenant, roomId);
-        const existing = await storage.readRoom(tenant, roomId);
+        const existing = await storage.readRoom(tenant, roomId, { sidecars: [] });
         if (!existing) {
           // Orphan-ACL recovery: a crash during create can leave an ACL sidecar
           // with no .ydoc. authorize(DELETE) above already confirmed the caller
@@ -897,7 +897,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           });
           if (denied(res, dec)) return;
           const composite = buildCompositeDocName(tenant, roomId);
-          const existing = await storage.readRoom(tenant, roomId);
+          const existing = await storage.readRoom(tenant, roomId, { sidecars: [] });
           if (!existing) {
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: `Room "${roomId}" not found` }));
@@ -925,12 +925,8 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           const ydocBytes = Buffer.from(Y.encodeStateAsUpdate(ydoc));
           ydoc.destroy();
 
-          await storage.writeRoom(tenant, roomId, {
-            ydocBytes,
-            secBytes: existing.secBytes,
-            commentsJson: existing.commentsJson,
-            lintJson: existing.lintJson,
-          });
+          // Sidecars are not re-written: writeRoom leaves null ones untouched.
+          await storage.writeRoom(tenant, roomId, { ydocBytes });
 
           // Also update live doc in boundDocs if active
           const liveDoc = boundDocs.get(composite);
@@ -1013,7 +1009,7 @@ function createHttpHandler({ storage, boundDocs, flushRoom, deleteRoomTransactio
           } else {
             // Fall back to reading persisted .ydoc to extract yMeta
             try {
-              const data = await storage.readRoom(tenant, id);
+              const data = await storage.readRoom(tenant, id, { sidecars: [] });
               if (data && data.ydocBytes) {
                 const tempDoc = new Y.Doc();
                 try {

@@ -45,6 +45,13 @@ describe('S3StorageBackend', () => {
         },
       };
     });
+    s3Mock.on(HeadObjectCommand).callsFake(async (input) => {
+      if (!stored.has(input.Key)) {
+        const err = new Error('NotFound'); err.name = 'NotFound';
+        throw err;
+      }
+      return { ContentLength: Buffer.byteLength(stored.get(input.Key)) };
+    });
 
     const backend = new S3StorageBackend({ client: new S3Client({ region: 'auto' }), bucket: 'test' });
     const ydocBytes = new Uint8Array([1, 2, 3, 4]);

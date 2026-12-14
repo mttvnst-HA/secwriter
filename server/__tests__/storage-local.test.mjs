@@ -47,6 +47,34 @@ describe('LocalStorageBackend', () => {
     assert.strictEqual(result.commentsJson, commentsJson);
   });
 
+  it('readRoom loads only the requested sidecars and refuses oversized ones', async () => {
+    const { MAX_COMMENTS_JSON_BYTES } = require('../storage-shared.cjs');
+    const backend = new LocalStorageBackend(freshDir());
+    const ydocBytes = Buffer.from([0x01]);
+    const secBytes = Buffer.from('<SEC/>', 'utf-8');
+    const commentsJson = 'x'.repeat(MAX_COMMENTS_JSON_BYTES + 1);
+    await backend.writeRoom(T, 'big', { ydocBytes, secBytes, commentsJson, lintJson: '{}' });
+
+    const reads = [];
+    const getBytes = backend._getBytes.bind(backend);
+    backend._getBytes = (key) => { reads.push(path.basename(key)); return getBytes(key); };
+
+    const ydocOnly = await backend.readRoom(T, 'big', { sidecars: [] });
+    assert.deepStrictEqual(ydocOnly, { ydocBytes, secBytes: null, commentsJson: null, lintJson: null });
+    assert.deepStrictEqual(reads, ['big.ydoc']);
+
+    reads.length = 0;
+    const sec = await backend.readRoom(T, 'big', { sidecars: ['sec'] });
+    assert.deepStrictEqual(sec.secBytes, secBytes);
+    assert.strictEqual(sec.commentsJson, null);
+    assert.deepStrictEqual(reads, ['big.ydoc', 'big.SEC']);
+
+    reads.length = 0;
+    await assert.rejects(backend.readRoom(T, 'big', { sidecars: ['comments'] }), /comments artifact exceeds/);
+    await assert.rejects(backend.readRoom(T, 'big'), /comments artifact exceeds/);
+    assert.ok(!reads.includes('big.comments.json'), 'oversized sidecar is refused before it is read');
+  });
+
   it('readRoom returns null for non-existent room', async () => {
     const backend = new LocalStorageBackend(freshDir());
     const result = await backend.readRoom(T, 'no-such-room');
