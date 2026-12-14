@@ -14,6 +14,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import http from 'node:http';
+import net from 'node:net';
 import { createRequire } from 'node:module';
 import * as Y from 'yjs';
 import { HocuspocusProvider } from '@hocuspocus/provider';
@@ -114,6 +115,109 @@ describe('Hocuspocus relay — WS-level security', () => {
       });
       assert.strictEqual(status, 200);
     } finally {
+      srv.cleanup?.(); srv.httpServer.close();
+    }
+  });
+
+  it('terminates an unauthenticated socket past the pre-auth byte budget, never fetching (jwt)', async () => {
+    let fetchCalls = 0;
+    const storage = { readRoom: async () => { fetchCalls++; return null; }, writeRoom: async () => {}, readAcl: async () => null };
+    const { srv, url } = await boot({ storage, authProvider: { requiresAuth: true, validateToken: async () => null } });
+    try {
+      const ws = new WS(url);
+      await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+      const closed = new Promise((resolve) => ws.once('close', (code) => resolve(code)));
+      ws.on('error', () => {});
+      // Non-auth Sync frames for a never-authenticated name, each 1 MiB:
+      // varString name, varUint type 0, payload. Hocuspocus alone would queue
+      // the first five and close with 4205.
+      const name = Buffer.from('acme/room');
+      const frame = Buffer.concat([Buffer.from([name.length]), name, Buffer.from([0]), Buffer.alloc(1024 * 1024)]);
+      for (let i = 0; i < 20; i++) ws.send(frame);
+      assert.strictEqual(await closed, 1006, 'terminated mid-frame by the raw pre-auth budget');
+      assert.strictEqual(fetchCalls, 0);
+
+      // A server-initiated close (a malformed message makes Hocuspocus call
+      // websocket.close) leaves ws reading; the budget must still apply then,
+      // not wait out ws's 30 s close timer. A raw TCP client, because a ws
+      // client would answer the server's close frame and end the stream.
+      const raw = net.connect(srv.httpServer.address().port, '127.0.0.1');
+      raw.on('error', () => {});
+      const rawClosed = new Promise((resolve) => raw.once('close', () => resolve(true)));
+      raw.write('GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+        + 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n');
+      await new Promise((resolve) => raw.once('data', resolve)); // 101
+      const maskedFrame = (len) => {
+        const h = Buffer.alloc(14); h[0] = 0x82; h[1] = 0x80 | 127;
+        h.writeBigUInt64BE(BigInt(len), 2);
+        return h;
+      };
+      raw.write(Buffer.concat([maskedFrame(3), Buffer.from([50, 0x61, 0x62]), maskedFrame(1024 * 1024), Buffer.alloc(256 * 1024)]));
+      const timedOut = new Promise((resolve) => setTimeout(() => resolve(false), 2000).unref());
+      const wasClosed = await Promise.race([rawClosed, timedOut]);
+      raw.destroy();
+      assert.ok(wasClosed, 'budget enforced while the server-initiated close is pending');
+    } finally {
+      srv.cleanup?.(); srv.httpServer.close();
+    }
+  });
+
+  it('terminates a socket that never authenticates at the deadline, even mid-frame; a provider still connects', async () => {
+    const storage = { readRoom: async () => null, writeRoom: async () => {}, readAcl: async () => null };
+    const { srv, url } = await boot({ storage, authProvider: { requiresAuth: false }, migrationCoordinator: null, wsAuthTimeoutMs: 300 });
+    const doc = new Y.Doc();
+    let prov;
+    try {
+      const ws = new WS(url);
+      await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+      const closed = new Promise((resolve) => ws.once('close', (code) => resolve(code)));
+      ws.on('error', () => {});
+      // Raw masked binary frame header declaring 1 MiB, then only 16 KiB of it.
+      const header = Buffer.alloc(14);
+      header[0] = 0x82; header[1] = 0x80 | 127;
+      header.writeBigUInt64BE(1024n * 1024n, 2);
+      ws._socket.write(Buffer.concat([header, Buffer.alloc(16 * 1024)]));
+      const start = Date.now();
+      assert.strictEqual(await closed, 1006);
+      assert.ok(Date.now() - start < 2000, 'closed at the deadline, not left open');
+
+      prov = new HocuspocusProvider({ url, name: '_public/deadline', document: doc, WebSocketPolyfill: WS });
+      await waitFor(() => prov.synced, 4000);
+      await new Promise((r) => setTimeout(r, 600));
+      assert.strictEqual(prov.configuration.websocketProvider.status, 'connected', 'authenticated socket outlives the deadline');
+    } finally {
+      prov?.destroy(); doc.destroy();
+      srv.cleanup?.(); srv.httpServer.close();
+    }
+  });
+
+  it('caps concurrently open sockets per client address and in total (503)', async () => {
+    const { parseTrustedProxies } = require_('../rate-limiter.cjs');
+    const storage = { readRoom: async () => null, writeRoom: async () => {}, readAcl: async () => null };
+    const { srv, url } = await boot({
+      storage, authProvider: { requiresAuth: false },
+      trustedProxies: parseTrustedProxies('127.0.0.1'), wsMaxSocketsPerIp: 2, wsMaxSockets: 3,
+    });
+    const open = [];
+    const connect = (ip) => new Promise((resolve) => {
+      const ws = new WS(url, { headers: { 'X-Forwarded-For': ip } });
+      ws.on('error', () => {});
+      ws.once('open', () => { open.push(ws); resolve({ status: 101, ws }); });
+      ws.once('unexpected-response', (_req, res) => { resolve({ status: res.statusCode }); ws.terminate(); });
+    });
+    try {
+      assert.strictEqual((await connect('203.0.113.1')).status, 101);
+      const second = await connect('203.0.113.1');
+      assert.strictEqual(second.status, 101);
+      assert.strictEqual((await connect('203.0.113.1')).status, 503, 'per-address cap');
+      assert.strictEqual((await connect('203.0.113.2')).status, 101);
+      assert.strictEqual((await connect('203.0.113.3')).status, 503, 'global cap');
+      // Closing a socket frees its slot.
+      await new Promise((resolve) => { second.ws.once('close', resolve); second.ws.close(); });
+      await new Promise((r) => setTimeout(r, 100));
+      assert.strictEqual((await connect('203.0.113.1')).status, 101);
+    } finally {
+      for (const ws of open) ws.terminate();
       srv.cleanup?.(); srv.httpServer.close();
     }
   });

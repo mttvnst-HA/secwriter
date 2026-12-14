@@ -60,6 +60,13 @@ const MAX_DOC_BYTES = 8 * 1024 * 1024;
 // 2x leaves room for framing. Without it ws defaults to 100 MiB per message,
 // buffered before onAuthenticate runs. Oversize frames close with 1009.
 const MAX_WS_MESSAGE_BYTES = 2 * MAX_DOC_BYTES;
+// Pre-auth socket bounds. Until a document on a socket authenticates, a real
+// provider sends only an Auth message (token + name), sync step 1 and
+// awareness: a few KB. The budget is counted on the raw TCP stream, so a frame
+// ws is still buffering (up to maxPayload) counts too. Past it, or past the
+// deadline without authenticating, the socket is terminated.
+const MAX_PREAUTH_BYTES = 64 * 1024;
+const WS_AUTH_TIMEOUT_MS = 30000;
 
 const DEBOUNCE_MS = 500;
 
@@ -93,6 +100,11 @@ function createCollabServer(config) {
     allowedOrigin = DEFAULT_ALLOWED_ORIGIN,
     allowedHosts = process.env.SIM_COLLAB_ALLOWED_HOSTS || '',
     wsRatePerMin = Number(process.env.SIM_RATE_LIMIT_WS_PER_MIN || 10),
+    // Concurrently open WS sockets, per client address and in total. The rate
+    // limit above counts upgrade attempts only, not sockets that stay open.
+    wsMaxSocketsPerIp = Number(process.env.SIM_WS_MAX_SOCKETS_PER_IP || 100),
+    wsMaxSockets = Number(process.env.SIM_WS_MAX_SOCKETS || 1000),
+    wsAuthTimeoutMs = WS_AUTH_TIMEOUT_MS,
     // Reverse proxies whose X-Forwarded-For is honored for rate-limit keys
     // (rate-limiter.cjs clientAddress). Empty = key on the TCP peer only.
     trustedProxies = parseTrustedProxies(process.env.SIM_TRUSTED_PROXIES),
@@ -593,6 +605,13 @@ function createCollabServer(config) {
       // false-empty → never re-seeds) and the seed's debounced store completes
       // before unload.
       unloadImmediately: false,
+      // Frames for a document name that has not authenticated yet (including
+      // further names on an already-authenticated socket) are queued by
+      // Hocuspocus; past these bounds it terminates the socket. Its default
+      // queue cap is 5 MiB. After auth, Hocuspocus's own `timeout` (60 s
+      // without a message) reaps idle or unresponsive sockets.
+      maxUnauthenticatedQueueSize: MAX_PREAUTH_BYTES,
+      maxPendingDocuments: 8,
     });
     const hwss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_MESSAGE_BYTES });
     // An unhandled 'error' on a ws WebSocketServer (or a per-connection socket,
@@ -603,6 +622,8 @@ function createCollabServer(config) {
     hwss.on('error', (err) => {
       log.error('server.ws-error', { err: err && err.message });
     });
+    const openSocketsByIp = new Map();
+    let openSockets = 0;
     httpServer.on('upgrade', (req, socket, head) => {
       // Pre-auth DoS seam (§1): per-client WS rate-limit BEFORE handleConnection.
       const ip = clientAddress(req, trustedProxies);
@@ -622,7 +643,17 @@ function createCollabServer(config) {
         socket.destroy();
         return;
       }
+      if (openSockets >= wsMaxSockets || (openSocketsByIp.get(ip) || 0) >= wsMaxSocketsPerIp) {
+        log.warn('ws.socket-cap', { ip, open: openSockets });
+        socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      // handleUpgrade calls back synchronously here (no verifyClient), so the
+      // cap check above and the count below cannot interleave.
       hwss.handleUpgrade(req, socket, head, (conn) => {
+        openSockets++;
+        openSocketsByIp.set(ip, (openSocketsByIp.get(ip) || 0) + 1);
         // documentName + token travel in-band (provider `name`/`token`); auth
         // runs in onAuthenticate. The 3rd arg is the defaultContext.
         // v4 `handleConnection` only CONSTRUCTS the ClientConnection — it does
@@ -635,7 +666,37 @@ function createCollabServer(config) {
           const bytes = Array.isArray(data) ? Buffer.concat(data) : data;
           clientConnection.handleMessage(new Uint8Array(bytes));
         });
+        // Pre-auth bounds (see MAX_PREAUTH_BYTES). ws attached its own 'data'
+        // listener first, so this one only counts the same chunks.
+        let preAuthBytes = 0;
+        const countPreAuth = (chunk) => {
+          if (clientConnection.hasAuthenticated) {
+            socket.removeListener('data', countPreAuth);
+            return;
+          }
+          preAuthBytes += chunk.length;
+          // Only while ws is still reading (its 'data' listener is attached).
+          // It detaches on a receive error (e.g. 1009) or a peer close frame
+          // and discards input from then on; a server-initiated close keeps
+          // reading, so CLOSING alone is not exempt.
+          if (preAuthBytes > MAX_PREAUTH_BYTES && socket.listenerCount('data') > 1) {
+            log.warn('ws.preauth-budget', { ip });
+            conn.terminate();
+          }
+        };
+        socket.on('data', countPreAuth);
+        const authTimer = setTimeout(() => {
+          if (clientConnection.hasAuthenticated) return;
+          log.warn('ws.auth-timeout', { ip });
+          conn.terminate();
+        }, wsAuthTimeoutMs);
+        if (authTimer.unref) authTimer.unref();
         conn.on('close', (code, reason) => {
+          clearTimeout(authTimer);
+          openSockets--;
+          const n = openSocketsByIp.get(ip) - 1;
+          if (n > 0) openSocketsByIp.set(ip, n);
+          else openSocketsByIp.delete(ip);
           clientConnection.handleClose({ code, reason: reason ? reason.toString() : '' });
         });
         // A socket-level error (malformed frame, ECONNRESET, TLS fault) emits

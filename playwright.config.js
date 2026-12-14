@@ -56,6 +56,7 @@ export default defineConfig({
         SIM_RATE_LIMIT_HTTP_WRITE_PER_MIN: '10000',
         SIM_RATE_LIMIT_HTTP_READ_PER_MIN: '10000',
         SIM_RATE_LIMIT_WS_PER_MIN: '10000',
+        SIM_WS_MAX_SOCKETS_PER_IP: '10000',
         SIM_LOCAL_STORAGE_DIR: 'server/collab-db-e2e',
       },
     },
