@@ -86,6 +86,17 @@ function attrsEqual(a, b) {
   return true;
 }
 
+// Y.Text gives an insert the formatting of the text just before it for any
+// key the insert does not name, so "<b>a</b>b" would store "b" as bold. Name
+// every known key, null where the html has none, so inserted text carries
+// exactly its own formatting.
+function explicitInsertAttrs(attrs) {
+  const out = {};
+  for (const key of NESTING_KEYS) out[key] = (attrs && attrs[key]) || null;
+  for (const key of AUX_KEYS) out[key] = (attrs && attrs[key]) || null;
+  return out;
+}
+
 /**
  * Build the opening HTML tag(s) string and matching closing tag(s) string for
  * a given attributes object, in the correct nesting order:
@@ -488,17 +499,6 @@ function attrsDelta(oldAttrs, newAttrs) {
     }
   }
   return hasChange ? delta : null;
-}
-
-// Y.Text gives an insert the formatting of the text just before it for any
-// key the insert does not name, so "<b>a</b>b" would store "b" as bold. Name
-// every known key, null where the html has none, so inserted text carries
-// exactly its own formatting.
-function explicitInsertAttrs(attrs) {
-  const out = {};
-  for (const key of NESTING_KEYS) out[key] = (attrs && attrs[key]) || null;
-  for (const key of AUX_KEYS) out[key] = (attrs && attrs[key]) || null;
-  return out;
 }
 
 /**
