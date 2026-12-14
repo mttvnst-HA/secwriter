@@ -433,3 +433,34 @@ describe('applyHtmlToYText with a peer embed in the Y.Text', () => {
     expect(yText.toDelta()).toEqual([{ insert: 'before after!' }]);
   });
 });
+
+describe('applyHtmlToYText with characters outside the BMP', () => {
+  // Y.Text positions count UTF-16 code units, so an emoji is 2 positions while
+  // the diff walks it as one character. Every keep, delete and insert after an
+  // astral character must advance by its code-unit width.
+  it.each([
+    ['insert after an emoji', 'a😀b', 'a😀xb'],
+    ['insert two emoji in one run', 'ab', 'a😀😀b'],
+    ['delete an emoji', 'a😀b', 'ab'],
+    ['delete text after an emoji', 'x😀abc', 'x😀c'],
+    ['replace an emoji', 'a😀b', 'a🎉b'],
+    ['mixed astral edits', '😀a😀b😀', 'a😀😀xb'],
+  ])('%s', (_name, before, after) => {
+    const ydoc = new Y.Doc();
+    const yText = ydoc.getText('t');
+    yText.insert(0, before);
+    applyHtmlToYText(yText, after);
+    expect(yText.toString()).toBe(after);
+  });
+
+  it('formats the full emoji and the text after it', () => {
+    const ydoc = new Y.Doc();
+    const yText = ydoc.getText('t');
+    yText.insert(0, 'x😀yz');
+    applyHtmlToYText(yText, 'x<strong>😀y</strong>z');
+    expect(yText.toString()).toBe('x😀yz');
+    expect(yTextToHtml(yText)).toBe(yTextToHtml(makeYText([
+      { insert: 'x' }, { insert: '😀y', attributes: { bold: true } }, { insert: 'z' },
+    ])));
+  });
+});

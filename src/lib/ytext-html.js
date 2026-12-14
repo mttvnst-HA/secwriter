@@ -490,6 +490,13 @@ function attrsDelta(oldAttrs, newAttrs) {
   return hasChange ? delta : null;
 }
 
+// Y.Text positions count UTF-16 code units. A tuple holds one code point
+// (two units for a character outside the BMP, such as an emoji) or, for a
+// peer embed, char null, which occupies one position.
+function unitWidth(tuple) {
+  return tuple.char === null ? 1 : tuple.char.length;
+}
+
 /**
  * Apply an HTML string to a Y.Text instance using minimal CRDT operations.
  *
@@ -550,30 +557,33 @@ export function applyHtmlToYText(yText, newHtml) {
         const delta = attrsDelta(oldTuples[op.oldIdx].attrs, newTuples[op.newIdx].attrs);
         const key = delta ? JSON.stringify(delta) : null;
         let len = 1;
+        let units = unitWidth(oldTuples[op.oldIdx]);
         while (k + len < ops.length && ops[k + len].type === 'keep') {
           const next = ops[k + len];
           const d = attrsDelta(oldTuples[next.oldIdx].attrs, newTuples[next.newIdx].attrs);
           if ((d ? JSON.stringify(d) : null) !== key) break;
+          units += unitWidth(oldTuples[next.oldIdx]);
           len++;
         }
-        if (delta) yText.format(pos, len, delta);
-        pos += len;
+        if (delta) yText.format(pos, units, delta);
+        pos += units;
         k += len;
       } else if (op.type === 'delete') {
         let len = 1;
-        while (k + len < ops.length && ops[k + len].type === 'delete') len++;
-        yText.delete(pos, len);
+        let units = unitWidth(oldTuples[op.oldIdx]);
+        while (k + len < ops.length && ops[k + len].type === 'delete') {
+          units += unitWidth(oldTuples[ops[k + len].oldIdx]);
+          len++;
+        }
+        yText.delete(pos, units);
         // pos stays same — next chars shift down
         k += len;
       } else {
         const attrs = newTuples[op.newIdx].attrs;
         let str = newTuples[op.newIdx].char;
         let len = 1;
-        // Group only single-code-unit chars: position advances one per
-        // tuple, as it did when each char was inserted on its own.
         while (
-          str.length === len && k + len < ops.length && ops[k + len].type === 'insert'
-          && newTuples[ops[k + len].newIdx].char.length === 1
+          k + len < ops.length && ops[k + len].type === 'insert'
           && attrsEqual(newTuples[ops[k + len].newIdx].attrs, attrs)
         ) {
           str += newTuples[ops[k + len].newIdx].char;
@@ -582,7 +592,7 @@ export function applyHtmlToYText(yText, newHtml) {
         // Only pass attrs if non-empty
         const hasAttrs = Object.keys(attrs).length > 0;
         yText.insert(pos, str, hasAttrs ? attrs : undefined);
-        pos += len;
+        pos += str.length;
         k += len;
       }
     }
