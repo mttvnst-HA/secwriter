@@ -163,6 +163,7 @@ const SCALAR_KEYS = ['id', 'type', 'part', 'depth', 'section', 'level', 'revisio
 // (blocks.js promote/demote), OLI level 1..4 (UFS Figure A-1), part a small
 // PART number (0 before the first PRT).
 const INT_SCALAR_RANGES = { part: [0, 99], depth: [0, 6], level: [1, 4] };
+const REVISION_KINDS = new Set(['add', 'del', 'chg']);
 // Table/REF blocks now use nested CRDT structures (ytable-crdt.js / yref-crdt.js)
 // instead of the former JSON_KEYS JSON-stringify approach.
 
@@ -332,8 +333,8 @@ function normalizeLegacyTable(v) {
   return table;
 }
 
-/** Build a plain block object from a Y.Map. */
-function yMapToBlock(yMap) {
+/** Read the scalar fields of a block Y.Map, keeping only valid values. */
+function readBlockScalars(yMap) {
   const block = {};
   for (const k of SCALAR_KEYS) {
     const v = yMap.get(k);
@@ -342,8 +343,20 @@ function yMapToBlock(yMap) {
       // unit), so keep only integers, clamped to their valid range.
       const [min, max] = INT_SCALAR_RANGES[k];
       if (Number.isInteger(v)) block[k] = Math.min(Math.max(v, min), max);
-    } else if (isSafeScalar(v)) block[k] = v;
+    } else if (k === 'revision') {
+      // The serializer turns revision into a tag name (toUpperCase), so keep
+      // only the supported kinds. null is kept as stored (section is null
+      // before the first title): dropping it makes the next publish delete
+      // the key as a new undo step.
+      if (v === null || REVISION_KINDS.has(v)) block[k] = v;
+    } else if (v === null || isBoundedString(v)) block[k] = v;
   }
+  return block;
+}
+
+/** Build a plain block object from a Y.Map. */
+function yMapToBlock(yMap) {
+  const block = readBlockScalars(yMap);
   const yHtml = yMap.get('html');
   // Sub-PR 1d (#47, ADR-0006): the html slot can be either Y.XmlFragment
   // (post-broker-migration, post-1d) or Y.Text (legacy v1, or migrationPartial
@@ -405,6 +418,19 @@ function isSafeScalar(v) {
     (typeof v === 'number' && Number.isFinite(v));
 }
 
+// Meta keys the UI and the serializer treat as strings (trim, toUpperCase,
+// template literals); any other type, null included, is reported as
+// undefined. No client writes null to these keys, and the serializer's
+// destructuring defaults do not apply to null (it would write SECTION null).
+const STRING_META_KEYS = new Set([
+  'sectionNumber', 'sectionTitle', 'date', 'fileName', 'rawHeader', 'lockedBy', 'lockedByName',
+]);
+
+// Comments plus reply entries the server's store reads from a room. Far
+// above any real review thread count; it bounds the objects a store builds
+// from a peer's map.
+export const MAX_COMMENT_ITEMS = 20000;
+
 function boundedString(v) {
   return isBoundedString(v) ? v : undefined;
 }
@@ -433,10 +459,48 @@ export function readYMeta(yMeta) {
         if (isBoundedString(name) && isBoundedString(content)) mta[name] = content;
       }
       out[key] = mta;
+    } else if (STRING_META_KEYS.has(key)) {
+      out[key] = isBoundedString(value) ? value : undefined;
     } else {
       out[key] = isSafeScalar(value) ? value : undefined;
     }
   });
+  return out;
+}
+
+const MAX_PRESENCE_CHARS = 256;
+
+function presenceString(v) {
+  return typeof v === 'string' && v.length > 0 && v.length <= MAX_PRESENCE_CHARS ? v : undefined;
+}
+
+/**
+ * Peers write their own awareness state, and the presence UI calls string
+ * methods on it during render. Keep only `user: { id, name, color? }` with
+ * bounded strings and `cursor: { blockId, index } | null`; the server's
+ * beforeHandleAwareness applies the same shape.
+ */
+export function readPresenceState(state) {
+  const out = {};
+  if (!state || typeof state !== 'object') return out;
+  const u = state.user;
+  if (u && typeof u === 'object') {
+    const id = presenceString(u.id);
+    // Names are typed freely, so a long one is shortened, not dropped.
+    const name = typeof u.name === 'string' && u.name.length > 0
+      ? u.name.slice(0, MAX_PRESENCE_CHARS)
+      : undefined;
+    if (id && name) {
+      out.user = { id, name };
+      const color = presenceString(u.color);
+      if (color) out.user.color = color;
+    }
+  }
+  const c = state.cursor;
+  const blockId = c && typeof c === 'object' ? presenceString(c.blockId) : undefined;
+  out.cursor = blockId && Number.isSafeInteger(c.index) && c.index >= 0
+    ? { blockId, index: c.index }
+    : null;
   return out;
 }
 
@@ -485,11 +549,18 @@ export function publishTcToDoc(ydoc, yTc, { enabled }) {
  * The shape matches the React `comments` Map value used elsewhere in the
  * app, so callers can do `new Map(Object.entries(readComments(yComments)))`.
  */
-export function readComments(yComments) {
+export function readComments(yComments, { maxItems = Infinity } = {}) {
   const out = {};
   if (!yComments || typeof yComments.forEach !== 'function') return out;
+  // Peers choose how many comments and entries there are, and each one read
+  // becomes a full object with defaults. The server's store passes
+  // MAX_COMMENT_ITEMS; browsers read every comment, because the comments
+  // reducer treats a seen comment missing from a read as deleted.
+  let items = 0;
   yComments.forEach((cMap, id) => {
+    if (items >= maxItems) return;
     if (!cMap || typeof cMap.get !== 'function') return;
+    items++;
     const entry = {
       id,
       blockId: boundedString(cMap.get('blockId')),
@@ -504,15 +575,29 @@ export function readComments(yComments) {
     const entries = cMap.get('entries');
     if (entries && typeof entries.forEach === 'function') {
       entries.forEach((eMap) => {
+        if (items >= maxItems) return;
         if (!eMap || typeof eMap.get !== 'function') return;
+        items++;
+        const e = {
+          id: boundedString(eMap.get('id')),
+          type: boundedString(eMap.get('type')),
+          authorId: boundedString(eMap.get('authorId')),
+          authorName: boundedString(eMap.get('authorName')),
+          authorColor: boundedString(eMap.get('authorColor')),
+          text: boundedString(eMap.get('text')),
+          ts: finiteNumber(eMap.get('ts')),
+        };
+        // An entry with none of its fields is not a reply; skip it rather
+        // than expand it into a default-filled object.
+        if (Object.values(e).every((v) => v === undefined)) return;
         entry.entries.push({
-          id: boundedString(eMap.get('id')) || '',
-          type: boundedString(eMap.get('type')) || 'reply',
-          authorId: boundedString(eMap.get('authorId')) || '',
-          authorName: boundedString(eMap.get('authorName')) || '',
-          authorColor: boundedString(eMap.get('authorColor')) || '',
-          text: boundedString(eMap.get('text')) || '',
-          ts: finiteNumber(eMap.get('ts')) || 0,
+          id: e.id || '',
+          type: e.type || 'reply',
+          authorId: e.authorId || '',
+          authorName: e.authorName || '',
+          authorColor: e.authorColor || '',
+          text: e.text || '',
+          ts: e.ts || 0,
         });
       });
     }
@@ -826,10 +911,10 @@ export function yBlocksToArray(yOrder, yStore, fallbackFor) {
     const prev = fallbackFor(id);
     if (!prev) continue;
     const merged = { ...prev };
+    const scalars = readBlockScalars(ymap);
     for (const k of SCALAR_KEYS) {
-      const v = ymap.get(k);
-      if (v === undefined) delete merged[k];
-      else merged[k] = v;
+      if (k in scalars) merged[k] = scalars[k];
+      else delete merged[k];
     }
     out.push(merged);
   }
@@ -1376,7 +1461,8 @@ export function createCollabSession({
   const handleAwareness = () => {
     const states = [];
     awareness.getStates().forEach((state, clientId) => {
-      if (state.user) states.push({ clientId, ...state });
+      const clean = readPresenceState(state);
+      if (clean.user) states.push({ clientId, ...clean });
     });
     onPresenceChange?.(states);
   };

@@ -314,8 +314,9 @@ class SecWriterDatabase extends Database {
         this.log.warn('flush.refused', { roomId: documentName, ...counts, maxStructs: MAX_DOC_STRUCTS, maxTypes: MAX_DOC_TYPES });
         throw new Error('document exceeds struct/type limits');
       }
-      const artifacts = await serializeRoom(document);
+      const { trimmed, ...artifacts } = await serializeRoom(document);
       stopClock();
+      if (trimmed && trimmed.length) this.log.warn('persist.sidecarTrimmed', { roomId: documentName, sidecars: trimmed });
       const { tenant, roomId } = splitCompositeDocName(documentName);
       await this.storage.writeRoom(tenant, roomId, artifacts);
       health.persistFailures = 0;

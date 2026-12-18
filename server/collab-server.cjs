@@ -197,9 +197,11 @@ function createCollabServer(config) {
       if (!hpDoc || !hpDoc.awareness) return [];
       const users = [];
       hpDoc.awareness.getStates().forEach((state) => {
-        if (state.user && state.user.id && state.user.name) {
-          users.push({ id: state.user.id, name: state.user.name, color: state.user.color || '#888' });
-        }
+        if (users.length >= MAX_ROSTER_USERS) return;
+        // beforeHandleAwareness already keeps only bounded strings; check
+        // again so the listing never emits another type.
+        const user = state && sanitizeAwarenessState(state).user;
+        if (user) users.push({ id: user.id, name: user.name, color: user.color || '#888' });
       });
       return users;
     } catch {
@@ -713,6 +715,7 @@ function createCollabServer(config) {
       quiet: true,
       onLoadDocument,
       beforeSync,
+      beforeHandleAwareness,
       async onAuthenticate(data) {
         try {
           const ctx = await onAuthenticate(data);
@@ -1155,6 +1158,116 @@ function startFromEnv() {
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
   return server;
+}
+
+// ── Awareness (presence) ─────────────────────────────────────────────────
+//
+// Every connection, a read-only viewer's included, sends awareness frames,
+// and Hocuspocus relays them to the room and keeps them for later joiners.
+// Before a frame is applied, each state is cut down to the fields the client
+// reads, as bounded strings, and a connection may only set or clear the
+// client ids it introduced itself.
+const MAX_AWARENESS_ID_CHARS = 256;
+const MAX_AWARENESS_NAME_CHARS = 256;
+const MAX_AWARENESS_COLOR_CHARS = 64;
+const MAX_AWARENESS_CLIENTS_PER_CONNECTION = 4;
+const MAX_ROSTER_USERS = 100;
+
+function awarenessString(v, max) {
+  return typeof v === 'string' && v.length > 0 && v.length <= max ? v : undefined;
+}
+
+// A display name is typed freely (the name prompt has no length limit), so a
+// long one is shortened rather than dropping the user from presence.
+function awarenessName(v) {
+  return typeof v === 'string' && v.length > 0 ? v.slice(0, MAX_AWARENESS_NAME_CHARS) : undefined;
+}
+
+/** Keep only `user: { id, name, color? }` and `cursor: { blockId, index } | null`. */
+function sanitizeAwarenessState(state) {
+  const out = {};
+  if (!state || typeof state !== 'object') return out;
+  const u = state.user;
+  if (u && typeof u === 'object') {
+    const id = awarenessString(u.id, MAX_AWARENESS_ID_CHARS);
+    const name = awarenessName(u.name);
+    if (id && name) {
+      out.user = { id, name };
+      const color = awarenessString(u.color, MAX_AWARENESS_COLOR_CHARS);
+      if (color) out.user.color = color;
+    }
+  }
+  const c = state.cursor;
+  if (c && typeof c === 'object') {
+    const blockId = awarenessString(c.blockId, MAX_AWARENESS_ID_CHARS);
+    out.cursor = blockId && Number.isSafeInteger(c.index) && c.index >= 0
+      ? { blockId, index: c.index }
+      : null;
+  } else if (c === null) {
+    out.cursor = null;
+  }
+  return out;
+}
+
+/**
+ * clientId -> owning connection, built once per frame. A frame can name
+ * millions of client ids, so a per-id scan of every connection would cost
+ * ids x connections on the shared event loop.
+ */
+function awarenessOwners(document) {
+  const owners = new Map();
+  for (const conn of document.getConnections()) {
+    for (const clientId of document.getClients(conn)) owners.set(clientId, conn);
+  }
+  return owners;
+}
+
+/**
+ * True when two connections belong to the same authenticated subject. A
+ * provider that reconnects on a new socket keeps its awareness client id,
+ * while the server may still hold the old socket until its ping timeout; the
+ * new connection must be able to take that id over. Under auth=none every
+ * connection is the shared public user, so no takeover is allowed there.
+ */
+function sameAwarenessSubject(a, b) {
+  const ua = a && a.context && a.context.user;
+  const ub = b && b.context && b.context.user;
+  return !!(ua && ub && typeof ua.id === 'string' && ua.id !== PUBLIC_TENANT &&
+    ua.id === ub.id && ua.tenant === ub.tenant);
+}
+
+async function beforeHandleAwareness({ document, connection, states, removedClients }) {
+  if (!connection) return;
+  let owned = document.getClients(connection).size;
+  const owners = awarenessOwners(document);
+  // The server's own awareness client id is never owned by a connection, and
+  // y-protocols renews whatever state it holds every 15s for as long as the
+  // document is resident, so a state written there would outlive its sender.
+  const serverClientId = document.awareness && document.awareness.clientID;
+  for (const [clientId, state] of states) {
+    if (clientId === serverClientId) { states.delete(clientId); continue; }
+    const owner = owners.get(clientId) || null;
+    if (owner && owner !== connection && !sameAwarenessSubject(owner, connection)) {
+      states.delete(clientId);
+      continue;
+    }
+    if (owner !== connection) {
+      if (owned >= MAX_AWARENESS_CLIENTS_PER_CONNECTION) { states.delete(clientId); continue; }
+      owned++;
+    }
+    states.set(clientId, sanitizeAwarenessState(state));
+  }
+  // Only a connection's own client ids may be cleared. Every state a
+  // connection sets is owned by it, so an unowned id has no state to clear;
+  // passing its removal through would still add an awareness meta entry
+  // (y-protocols keeps meta for removed clients and scans it every 3s), so a
+  // frame of forged removals would grow that map without bound.
+  for (const clientId of removedClients) {
+    const owner = owners.get(clientId);
+    if (owner !== connection && !(owner && sameAwarenessSubject(owner, connection))) {
+      removedClients.delete(clientId);
+    }
+  }
 }
 
 module.exports = { createCollabServer, startFromEnv, MAX_DOC_BYTES, MAX_WS_MESSAGE_BYTES };
